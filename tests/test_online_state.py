@@ -559,6 +559,17 @@ class _BatchClient(_PollClient):
         }
 
 
+class _ExpiredClient(_BatchClient):
+    """Every request, batched or not, reports an expired session."""
+
+    def __init__(self) -> None:
+        super().__init__(error=coordinator_module.RokiAuthError("HTTP 401"))
+
+    async def async_get_properties(self, guid):
+        self.polls.append(guid)
+        raise coordinator_module.RokiAuthError("HTTP 401")
+
+
 def _batch_coordinator(batch=None, error=None, data=None):
     devices = [REST_DEVICE, OTHER_REST]
     instance = _make_coordinator(devices)
@@ -621,6 +632,39 @@ def test_a_rejected_batch_is_not_an_outage():
     assert instance._batch_unsupported is True
     assert data[REST_GUID] == {"power": 1}
     assert data[OTHER_REST["guid"]] == {"power": 0}
+
+
+def test_a_batch_refused_for_auth_falls_back_instead_of_asking_for_a_reauth():
+    # A 401/403 on the batched endpoint describes that request, not the account:
+    # a gateway rejecting the list form looks exactly like it.  The per-device
+    # calls are what decides whether the session expired -- raising
+    # ConfigEntryAuthFailed from the batch started a reauth flow that could
+    # never succeed and repeated on every reload.
+    instance = _batch_coordinator(
+        error=coordinator_module.RokiAuthError("HTTP 403: denied"),
+        data={REST_GUID: {"power": 1}, OTHER_REST["guid"]: {"power": 0}},
+    )
+    data = asyncio.run(instance._async_update_data())
+
+    assert instance._batch_unsupported is True
+    assert set(instance.client.polls) == {REST_GUID, OTHER_REST["guid"]}
+    assert data[REST_GUID] == {"power": 1}
+    assert data[OTHER_REST["guid"]] == {"power": 0}
+
+
+def test_an_expired_session_still_reaches_the_reauth_flow():
+    # The fallback must not swallow a genuinely expired token: when the
+    # per-device calls fail the same way, the auth failure is still raised.
+    instance = _batch_coordinator(
+        data={REST_GUID: {"power": 1}, OTHER_REST["guid"]: {"power": 1}},
+    )
+    instance.client = _ExpiredClient()
+
+    with pytest.raises(coordinator_module.ConfigEntryAuthFailed):
+        asyncio.run(instance._async_update_data())
+
+    assert len(instance.client.batch_calls) == 1
+    assert set(instance.client.polls) == {REST_GUID, OTHER_REST["guid"]}
 
 
 def test_one_device_is_never_batched():

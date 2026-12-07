@@ -56,7 +56,10 @@ DEFAULT_ALLOW_UNVERIFIED_CONTROLS = False
 LEARN_DEFAULT_SECONDS = 300
 LEARN_MAX_SECONDS = 600
 LEARN_GAP_SECONDS = 2.5
+#: Frames kept per session, and action groups (one gap-separated burst each).
+#: Reaching either bound stops the recording; the session keeps what it has.
 LEARN_MAX_ACTIONS = 50
+LEARN_MAX_GROUPS = 50
 LEARN_MAX_BODY_BYTES = 64
 
 # The countdown entity redraws itself on this interval while a timer runs, so

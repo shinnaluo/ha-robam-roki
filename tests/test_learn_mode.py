@@ -297,6 +297,7 @@ def test_frames_from_another_controller_are_recorded() -> None:
         )
         result = await _stop(coordinator)
         assert result["device_id"] == GUID
+        assert result["truncated"] is False
         assert result["actions"] == [
             {
                 "index": 1,
@@ -410,6 +411,51 @@ def test_at_most_fifty_groups_are_recorded() -> None:
         finally:
             coordinator_module.time.monotonic = original
         assert len(result["actions"]) == const.LEARN_MAX_ACTIONS
+        # The cap stops the recording, not the session, and the user is told
+        # the tail was dropped rather than being shown a clean "50 actions".
+        assert result["truncated"] is True
+        assert "记录上限" in NOTIFICATIONS[-1]["message"]
+
+    asyncio.run(scenario())
+
+
+def test_a_missing_snapshot_does_not_report_every_property_as_cleared() -> None:
+    async def scenario() -> None:
+        coordinator = _make_coordinator({GUID: {"workStatus": 0, "fanLevel": 2}})
+        clock = [100.0]
+        original = coordinator_module.time.monotonic
+        coordinator_module.time.monotonic = lambda: clock[0]
+        try:
+            coordinator.learn_start(GUID, 60)
+            clock[0] += 1.0
+            coordinator._handle_mqtt_message(
+                _topic(), _frame(OTHER_APP_GUID, 132, b"\x01")
+            )
+
+            # Every poll for this device failed, so the coordinator holds
+            # nothing for it while the appliance itself never changed.
+            del coordinator.data[GUID]
+            clock[0] += 5.0
+            coordinator._handle_mqtt_message(
+                _topic(), _frame(OTHER_APP_GUID, 134, b"\x02")
+            )
+
+            coordinator.data[GUID] = {"workStatus": 0, "fanLevel": 3}
+            clock[0] += 5.0
+            coordinator._handle_mqtt_message(
+                _topic(), _frame(OTHER_APP_GUID, 136, b"\x01")
+            )
+            result = await _stop(coordinator)
+        finally:
+            coordinator_module.time.monotonic = original
+
+        # The failed cycle observed nothing and kept the old baseline, so the
+        # group after it reports the real change instead of "everything was
+        # cleared" followed by "everything was set again".
+        assert result["actions"][0]["observed"] == {}
+        assert result["actions"][1]["observed"] == {
+            "fanLevel": {"from": 2, "to": 3}
+        }
 
     asyncio.run(scenario())
 

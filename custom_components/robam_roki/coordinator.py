@@ -408,7 +408,18 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             try:
                 batch = await self.client.async_get_properties_many(targets)
             except RokiAuthError as err:
-                return [err for _ in targets]
+                # A 401/403 on the *batch* endpoint does not prove the account's
+                # session is gone: a gateway can reject the list form while the
+                # per-device endpoint answers fine.  Latch it like any other
+                # refusal and let the per-device calls below decide whether the
+                # token really expired -- raising auth failure from here
+                # started a reauth flow that could never succeed.
+                _LOGGER.debug(
+                    "Batch property query was refused (%s); polling per device",
+                    err,
+                )
+                self._batch_unsupported = True
+                batch = {}
             except Exception as err:  # noqa: BLE001 - any refusal means "no batch"
                 _LOGGER.debug(
                     "Batch property query failed (%s); polling per device", err
@@ -911,9 +922,7 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 "learning already running for another device"
             )
         seconds = max(1, min(LEARN_MAX_SECONDS, int(duration)))
-        properties = dict(
-            (self.__dict__.get("data") or {}).get(device_id) or {}
-        )
+        properties = self._snapshot_for(device_id)
         state = learn.new_session(
             device_id,
             properties,
@@ -993,10 +1002,15 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 self._device_name(str(state["guid"])),
                 str(state["guid"]),
                 actions,
+                truncated=bool(state.get("truncated")),
             ),
             title="ROBAM ROKI 学习模式",
         )
-        return {"device_id": state["guid"], "actions": actions}
+        return {
+            "device_id": state["guid"],
+            "actions": actions,
+            "truncated": bool(state.get("truncated")),
+        }
 
     def learned_controls(self, device_id: str) -> list[dict[str, Any]]:
         """The last learning session's groups, grouped for the drafter.
@@ -1027,9 +1041,18 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             app_guid=str(getattr(client, "app_guid", "") or "") or None,
         )
 
-    def _snapshot_for(self, device_id: str) -> dict[str, Any]:
-        """The properties the coordinator currently holds for a device."""
-        return dict((self.__dict__.get("data") or {}).get(device_id) or {})
+    def _snapshot_for(self, device_id: str) -> dict[str, Any] | None:
+        """The properties the coordinator currently holds for a device.
+
+        ``None`` when it holds none at all (no seed data yet, or every poll for
+        it just failed): an empty dict would be read as "the appliance reports
+        nothing", and the learning diff would then claim every property had
+        been cleared.
+        """
+        data = self.__dict__.get("data") or {}
+        if device_id not in data:
+            return None
+        return dict(data[device_id] or {})
 
     def _close_learn_group(self, state: dict[str, Any]) -> None:
         """Attach the property diff observed at the end of the current group."""

@@ -111,7 +111,13 @@ class BinarySensorSpec:
 
 
 class RokiDeviceDriver:
-    """Base driver representing a category of ROBAM kitchen appliances."""
+    """Base driver representing a category of ROBAM kitchen appliances.
+
+    A driver carries no per-entity state.  ``get_driver_for_device`` caches one
+    instance per device and hands it to every entity of that appliance, so a
+    mutable field here would be silently shared by all of them; derive
+    everything from ``coordinator`` at call time instead.
+    """
 
     category_code: str = ""
     category_name: str = "Device"

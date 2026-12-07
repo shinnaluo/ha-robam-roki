@@ -50,7 +50,13 @@ async def test_diagnostics_redacts_credentials():
         "user_id": 99999,
         "devices": coordinator.devices,
     }
-    entry.options = {"scan_interval": 30}
+    entry.options = {
+        "scan_interval": 30,
+        "levels": "1,2,3",
+        # Options are exported too: a credential-bearing option added later must
+        # be masked exactly like the same key in entry.data.
+        "password_hash": "secret_md5_digest",
+    }
     entry.runtime_data = MagicMock()
     entry.runtime_data.coordinator = coordinator
 
@@ -64,6 +70,11 @@ async def test_diagnostics_redacts_credentials():
     assert diag["entry"]["data"]["app_guid"] == "**REDACTED**"
     assert diag["entry"]["data"]["user_id"] == "**REDACTED**"
     assert diag["entry"]["title"] == "138****0000"
+
+    # Validate that entry.options goes through the same policy
+    assert diag["entry"]["options"]["scan_interval"] == 30
+    assert diag["entry"]["options"]["levels"] == "1,2,3"
+    assert diag["entry"]["options"]["password_hash"] == "**REDACTED**"
 
     # Validate device masking
     sanitized_device = diag["devices"][0]

@@ -22,6 +22,7 @@ from .const import (
     LEARN_GAP_SECONDS,
     LEARN_MAX_ACTIONS,
     LEARN_MAX_BODY_BYTES,
+    LEARN_MAX_GROUPS,
     LEARN_MAX_SECONDS,
 )
 from .draft import strip_frame_envelope
@@ -45,9 +46,17 @@ def device_from_topic(topic: str) -> str | None:
 
 
 def snapshot_diff(
-    before: dict[str, Any], after: dict[str, Any]
+    before: dict[str, Any] | None, after: dict[str, Any] | None
 ) -> dict[str, dict[str, Any]]:
-    """The property changes between two snapshots: key -> {from, to}."""
+    """The property changes between two snapshots: key -> {from, to}.
+
+    ``None`` means "this device has no properties right now" -- before the
+    first successful poll, or after a poll cycle that failed for it.  That is
+    not the same as an empty snapshot: diffing against it would report every
+    key as removed from a state the appliance never left.
+    """
+    if before is None or after is None:
+        return {}
     observed: dict[str, dict[str, Any]] = {}
     for key in sorted(set(before) | set(after)):
         old = before.get(key)
@@ -59,7 +68,7 @@ def snapshot_diff(
 
 def new_session(
     guid: str,
-    properties: dict[str, Any],
+    properties: dict[str, Any] | None,
     seconds: int,
     *,
     now: datetime | None = None,
@@ -74,13 +83,16 @@ def new_session(
         "started_at": started,
         "started_monotonic": started_monotonic,
         "deadline": started + timedelta(seconds=clamped),
-        "last_snapshot": dict(properties),
+        # ``None`` until the coordinator holds real properties for the device;
+        # the first diff is then empty instead of "everything was just set".
+        "last_snapshot": dict(properties) if properties is not None else None,
         "actions": [],
         "groups_detail": [],
         "group_start": 0,
         "groups": 0,
         "last_frame_at": None,
         "cancel": None,
+        "truncated": False,
         "seconds": clamped,
     }
 
@@ -121,10 +133,17 @@ def record_frame(
     if last is None:
         state["groups"] = 1
     elif now - last > LEARN_GAP_SECONDS:
-        close_group(state, snapshot or {})
-        if state["groups"] >= LEARN_MAX_ACTIONS:
+        close_group(state, snapshot)
+        if state["groups"] >= LEARN_MAX_GROUPS:
+            # Both caps stop the recording rather than the session: the buffer
+            # is bounded, the user still gets the frames captured so far, and
+            # the flag tells them why it stopped early.
+            state["truncated"] = True
             return False
         state["groups"] += 1
+    if len(state["actions"]) >= LEARN_MAX_ACTIONS:
+        state["truncated"] = True
+        return False
     body = payload[MIN_FRAME_BYTES:]
     state["actions"].append(
         {
@@ -140,9 +159,14 @@ def record_frame(
 
 
 def close_group(
-    state: dict[str, Any], snapshot: dict[str, Any]
+    state: dict[str, Any], snapshot: dict[str, Any] | None
 ) -> dict[str, Any] | None:
     """Attach the property diff observed at the end of the current group.
+
+    ``snapshot`` is the coordinator's current properties, or ``None`` when it
+    holds none for this device.  A missing snapshot keeps the previous baseline
+    and records an empty observation, so a failed poll cycle cannot fabricate
+    "the appliance turned everything off".
 
     Returns the diff that was recorded, or None when the group was empty.
     """
@@ -151,7 +175,8 @@ def close_group(
     if start >= len(actions):
         return None
     observed = snapshot_diff(state["last_snapshot"], snapshot)
-    state["last_snapshot"] = dict(snapshot)
+    if snapshot is not None:
+        state["last_snapshot"] = dict(snapshot)
     group_actions = actions[start:]
     for action in group_actions:
         action["observed"] = observed
@@ -183,7 +208,11 @@ def result_actions(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def result_text(
-    name: str, device_id: str, actions: list[dict[str, Any]]
+    name: str,
+    device_id: str,
+    actions: list[dict[str, Any]],
+    *,
+    truncated: bool = False,
 ) -> str:
     """The notification shown when a session ends."""
     if not actions:
@@ -211,6 +240,11 @@ def result_text(
             )
             line += f"（观察到 {effects}）"
         lines.append(line)
+    if truncated:
+        lines.append(
+            f"（已到记录上限（{LEARN_MAX_GROUPS} 组 / {LEARN_MAX_ACTIONS} 个动作），"
+            "后面的动作没有记录；若还需要更多，可以再开一次学习）"
+        )
     return "\n".join(lines)
 
 

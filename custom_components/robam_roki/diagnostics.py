@@ -66,7 +66,9 @@ async def async_get_config_entry_diagnostics(
         "entry": {
             "title": mask_phone(entry.title),
             "data": entry_data,
-            "options": dict(entry.options),
+            # Same policy as ``data``: today the options hold no credentials,
+            # but a future option that does must not slip out unmasked.
+            "options": redact_secrets(dict(entry.options)),
         },
         "coordinator": {
             "sse_connected": coordinator._sse_connected,
