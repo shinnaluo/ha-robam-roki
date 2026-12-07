@@ -3,6 +3,23 @@
 本文件是 HACS/GitHub Release 的正文来源：`tools/publish_release.py` 会取出对应版本的
 小节作为 release 说明，缺失就不允许发布。版本号写在 `manifest.json`。
 
+## [未发布]
+
+只有 CI 基线，没有行为变化，因此不发版。
+
+- **真实 HA 的回归基线从 2026.2.3 提到 2026.10.4**：`real-home-assistant` 作业改用
+  Python 3.14 + `pytest-homeassistant-custom-component==0.13.375`（该版本钉住
+  `homeassistant==2026.10.4`，是 harness 跟上的最新 HA；2026.12 还没有对应版本）。
+  静态核对过 2026.11/2026.12 的破坏性变更：本集成没有用被弃用的 `ATTR_IDENTIFIERS`
+  等 device info 常量，`DeviceInfo` 全走关键字参数，flow result 只用
+  `async_show_form`/`async_abort`，不受影响。
+- **stub 套件也跑 3.14**：`pytest` 矩阵加一档，跟真实 HA 作业保持同一个解释器。
+- 两处测试里的 `asyncio.iscoroutinefunction` 换成 `inspect.iscoroutinefunction`：
+  前者在 3.14 起弃用、3.16 移除。
+- `hacs.json` 的 `homeassistant: 2024.11.0` **没有上调**：它是安装门槛，上调会直接
+  掐掉老版本用户通过 HACS 收更新的通道，而收益只是“声明更贴近实测”。README 里改为
+  写明实测基线，不再默认老版本一定兼容。
+
 ## [0.9.0] - 2026-12-07
 
 一次“把欠账还清”的版本：不新增设备支持，减少一个会失败的控制、减少无意义的云端请求，

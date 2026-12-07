@@ -58,7 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.12", "3.13"]
+        # 3.12 is the floor Home Assistant 2024.11 accepted; 3.14 is what the
+        # real-HA job below needs, so the stub suite gets run there too.
+        python-version: ["3.12", "3.13", "3.14"]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -99,7 +101,8 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          # The harness pins Python >= 3.14 since 0.13.317.
+          python-version: "3.14"
 
       - name: Install the test harness
         run: |
@@ -107,7 +110,9 @@ jobs:
           # Pinned: the package chooses the Home Assistant version, so an
           # unpinned install would change the HA under test on its own schedule.
           # Bump the pin together with a local run of ``pytest tests_ha``.
-          pip install "pytest-homeassistant-custom-component==0.13.316"
+          # 0.13.375 -> homeassistant==2026.10.4, the newest HA the harness has
+          # caught up with (2026.12 is not covered by a release yet).
+          pip install "pytest-homeassistant-custom-component==0.13.375"
 
       - name: Run the smoke tests
         run: |

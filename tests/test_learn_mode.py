@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import sys
 import types
 from datetime import timedelta
@@ -584,7 +585,7 @@ def test_the_timeout_callback_stops_the_session() -> None:
         coordinator.learn_start(GUID, 60)
         entry = CALL_LATER[-1]
         assert entry["delay"] == 60
-        assert asyncio.iscoroutinefunction(entry["action"])
+        assert inspect.iscoroutinefunction(entry["action"])
         await entry["action"](None)
         assert coordinator.learn_active() is False
         # The end notification explains the empty result and its fallback.

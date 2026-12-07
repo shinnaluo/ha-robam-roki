@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import json
 import re
 import sys
@@ -876,7 +877,7 @@ def _key_shape(value: Any) -> Any:
 def test_integration_registers_the_service_through_async_setup() -> None:
     from custom_components.robam_roki import async_setup
 
-    assert asyncio.iscoroutinefunction(async_setup)
+    assert inspect.iscoroutinefunction(async_setup)
 
 
 def test_service_module_imports_only_through_ha_stubs() -> None:

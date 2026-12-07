@@ -36,6 +36,9 @@
 
 需要 Home Assistant 2024.11.0 或更新版本。
 
+回归基线：集成侧的冒烟测试在真实 HA **2026.10.4**（`pytest-homeassistant-custom-component==0.13.375`）
+上跑通；比这更老的版本没有纳入自动回归，遇到问题请附诊断包反馈。
+
 ### HACS（推荐）
 
 1. 打开 Home Assistant 的 **HACS → 集成**。
