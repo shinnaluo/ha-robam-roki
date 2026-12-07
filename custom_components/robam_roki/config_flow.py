@@ -18,7 +18,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import DeviceSelector, DeviceSelectorConfig
 
-from .api import RokiApiError, RokiAuthError, RokiClient, RokiError
+from .api import RokiApiError, RokiAuthError, RokiClient, RokiError, hash_password
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_ALLOW_UNVERIFIED_CONTROLS,
@@ -30,6 +30,7 @@ from .const import (
     CONF_LEVELS,
     CONF_MAX_LEVEL,
     CONF_PASSWORD,
+    CONF_PASSWORD_HASH,
     CONF_PHONE,
     CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
@@ -56,6 +57,7 @@ DEFAULT_LEVELS_TEXT = ",".join(str(level) for level in DEFAULT_LEVELS)
 #: The entries of the options menu (each one is also a step id).  Only the
 #: self-service items are numbered, and their labels live in the translations.
 OPTIONS_MENU_GENERAL = "general"
+OPTIONS_MENU_RESCAN = "rescan"
 OPTIONS_MENU_LEARN = "learn"
 OPTIONS_MENU_DRAFT = "draft"
 OPTIONS_MENU_EXPORT = "export"
@@ -75,6 +77,9 @@ CONF_DRAFT_DEVICE = "device_id"
 CONF_REMOVE_DRAFTS = "remove_drafts"
 CONF_REMOVE_FIXTURES = "remove_fixtures"
 CONF_REMOVE_EXPORTS = "remove_exports"
+
+#: Field of the device rescan step.
+CONF_RESCAN_CONFIRM = "add_devices"
 
 #: Fields of the draft confirmation step.
 CONF_ENABLE_UNVERIFIED = "enable_unverified_controls"
@@ -133,7 +138,9 @@ class RobamRokiConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._devices = supported
                 self._pending = {
                     CONF_PHONE: phone,
-                    CONF_PASSWORD: password,
+                    # Only the digest is stored; the plaintext never leaves
+                    # this step.
+                    CONF_PASSWORD_HASH: hash_password(password),
                     CONF_USER_ID: client.user_id,
                     CONF_DEVICE_TOKEN: client.device_token,
                     CONF_APP_GUID: client.app_guid,
@@ -220,7 +227,9 @@ class RobamRokiConfigFlow(ConfigFlow, domain=DOMAIN):
                     entry,
                     data={
                         **entry.data,
-                        CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        CONF_PASSWORD_HASH: hash_password(
+                            user_input[CONF_PASSWORD]
+                        ),
                         CONF_USER_ID: client.user_id,
                         CONF_ACCESS_TOKEN: client.access_token,
                         CONF_TOKEN_TYPE: client.token_type,
@@ -323,12 +332,84 @@ class RobamRokiOptionsFlow(OptionsFlow):
             step_id="init",
             menu_options=[
                 OPTIONS_MENU_GENERAL,
+                OPTIONS_MENU_RESCAN,
                 OPTIONS_MENU_LEARN,
                 OPTIONS_MENU_DRAFT,
                 OPTIONS_MENU_EXPORT,
                 OPTIONS_MENU_CLEANUP,
             ],
         )
+
+    # -- new devices ------------------------------------------------------
+
+    async def async_step_rescan(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Look the account up again and add devices that appeared since setup.
+
+        The device list was frozen at first setup, so a hood bought later never
+        showed up: the only workaround was deleting and re-adding the entry,
+        which renames every entity and breaks the automations using them.
+        """
+        entry = self._entry()
+        coordinator = self._coordinator()
+        if entry is None or coordinator is None:
+            return self.async_abort(reason="rescan_failed")
+        known = {
+            str(device.get("guid"))
+            for device in (entry.data.get(CONF_DEVICES) or [])
+        }
+        if user_input is not None:
+            new_devices = self._pending_rescan_devices()
+            if not user_input.get(CONF_RESCAN_CONFIRM) or not new_devices:
+                return self.async_abort(reason="rescan_cancelled")
+            merged = [
+                dict(device) for device in (entry.data.get(CONF_DEVICES) or [])
+            ]
+            merged.extend(new_devices)
+            self.hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_DEVICES: merged}
+            )
+            await self.hass.config_entries.async_reload(entry.entry_id)
+            return self.async_abort(
+                reason="rescan_done",
+                description_placeholders={"count": str(len(new_devices))},
+            )
+
+        try:
+            devices = await coordinator.client.async_get_devices()
+            supported = await RobamRokiConfigFlow._detect_devices(
+                coordinator.client, devices
+            )
+        except RokiError as err:
+            _LOGGER.debug("rescan failed: %s", err)
+            return self.async_abort(reason="rescan_failed")
+        new_devices = [
+            device for device in supported if str(device["guid"]) not in known
+        ]
+        self._rescan_devices = new_devices
+        if not new_devices:
+            return self.async_abort(reason="rescan_no_new_devices")
+        return self.async_show_form(
+            step_id="rescan",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_RESCAN_CONFIRM, default=True): bool,
+                }
+            ),
+            description_placeholders={
+                "devices": "\n".join(
+                    f"- {device.get('name') or device['guid']} "
+                    f"({str(device['guid'])[:5]})"
+                    for device in new_devices
+                ),
+                "count": str(len(new_devices)),
+            },
+        )
+
+    def _pending_rescan_devices(self) -> list[dict[str, Any]]:
+        """The devices the last :meth:`async_step_rescan` found."""
+        return list(getattr(self, "_rescan_devices", None) or [])
 
     # -- general settings -------------------------------------------------
 

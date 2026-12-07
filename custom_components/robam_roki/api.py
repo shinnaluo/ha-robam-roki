@@ -62,6 +62,9 @@ CLIENT_ID = "roki_client"
 CLIENT_SECRET = "test"
 APP_TYPE = "RKDRD"
 GRANT_TYPE = "roki"
+#: The token endpoint also advertises a refresh grant; the app uses it when the
+#: access token ages out without asking for the password again.
+GRANT_TYPE_REFRESH = "refresh_token"
 
 LOGIN_PASSWORD = "mobilePassword"
 
@@ -240,11 +243,16 @@ class RokiClient:
         phone: str | None = None,
         password: str | None = None,
         *,
+        password_is_hashed: bool = False,
         base_url: str = BASE_URL,
     ) -> None:
         self._session = session
         self.phone = phone
         self.password = password
+        # A config entry stores the MD5 the login endpoint expects, not the
+        # plaintext password; a caller that passes a plaintext one (the CLI,
+        # the config flow while the user is typing) leaves this False.
+        self.password_is_hashed = password_is_hashed
         self.base_url = base_url.rstrip("/")
 
         self.access_token: str | None = None
@@ -254,6 +262,14 @@ class RokiClient:
         self.user_id: str | None = None
         self.device_token: str = uuid.uuid4().hex[:16]
         self.app_guid: str | None = None
+        # True when app_guid is a locally invented fallback rather than the id
+        # the cloud issued.  Such a value must never be persisted (see
+        # async_get_app_guid): the cloud routes pushes and authorises the MQTT
+        # client id by this id, so a wrong one survives forever once saved.
+        self.app_guid_is_local: bool = False
+        # Set once the cloud refuses the refresh grant, so a later expiry does
+        # not pay for a second failing round trip before the password login.
+        self._refresh_unsupported: bool = False
 
         self._relogin_lock = asyncio.Lock()
 
@@ -298,9 +314,54 @@ class RokiClient:
         async with self._relogin_lock:
             if self.token_valid:
                 return
+            # Try the refresh grant first: it needs no password, so the stored
+            # password stays cold and a changed password on the account does
+            # not break an already-authorised session.
+            if await self._async_try_refresh():
+                return
             if not self.phone or not self.password:
                 raise RokiAuthError("No credentials available for re-login")
             await self.async_login()
+
+    async def _async_try_refresh(self) -> bool:
+        """Redeem the refresh token; ``False`` means "log in again"."""
+        if not self.refresh_token or self._refresh_unsupported:
+            return False
+        try:
+            payload = await self._request(
+                "POST",
+                "/rest/auth/api/oauth/token",
+                form={
+                    "grant_type": GRANT_TYPE_REFRESH,
+                    "refreshToken": self.refresh_token,
+                    "client_id": CLIENT_ID,
+                    "client_secret": CLIENT_SECRET,
+                    "appType": APP_TYPE,
+                },
+                authenticated=False,
+            )
+            data = self._check(payload)
+        except RokiError as err:
+            self._refresh_unsupported = True
+            _LOGGER.debug(
+                "Refresh grant refused, falling back to the password: %s", err
+            )
+            return False
+        access_token = data.get("access_token")
+        if not access_token:
+            self._refresh_unsupported = True
+            _LOGGER.debug("Refresh grant answered without an access token")
+            return False
+        self.access_token = str(access_token)
+        self.token_type = str(data.get("token_type") or self.token_type or "bearer")
+        if data.get("refresh_token"):
+            self.refresh_token = str(data["refresh_token"])
+        expires_in = as_int(data.get("expires_in"), 0)
+        if expires_in > 10_000_000:
+            expires_in //= 1000
+        self.expires_at = time.time() + max(expires_in, _MIN_TOKEN_LIFETIME)
+        _LOGGER.debug("Refreshed the ROKI access token without a password")
+        return True
 
     async def async_force_relogin(self) -> None:
         """Log in again even if the local token still looks valid."""
@@ -468,7 +529,11 @@ class RokiClient:
                     "loginType": LOGIN_PASSWORD,
                     "sjhm": self.phone,
                     "smsCode": "",
-                    "password": hash_password(self.password),
+                    "password": (
+                        self.password
+                        if self.password_is_hashed
+                        else hash_password(self.password)
+                    ),
                     "access_token": "",
                     "refreshToken": "",
                     "openId": "",
@@ -550,7 +615,16 @@ class RokiClient:
     # -- app guid (used as SSE connectId) ---------------------------------
 
     async def async_get_app_guid(self) -> str | None:
-        if self.app_guid:
+        """Return the cloud-issued app guid, or ``None`` if it is unavailable.
+
+        A locally invented guid is a last resort: the MQTT username and the
+        SSE ``connectId`` are both derived from this value, so a wrong one
+        silently breaks push without breaking anything a user would notice at
+        setup time.  It is therefore returned (the transports need *some*
+        syntactically valid id to attempt a connection) but flagged as local so
+        no caller persists it and the next setup retries the real endpoint.
+        """
+        if self.app_guid and not self.app_guid_is_local:
             return self.app_guid
         try:
             payload = await self._request(
@@ -568,12 +642,21 @@ class RokiClient:
             )
             if isinstance(payload, Mapping) and payload.get("appGuid"):
                 self.app_guid = str(payload["appGuid"])
+                self.app_guid_is_local = False
         except RokiError:
             _LOGGER.debug("Could not obtain app guid", exc_info=True)
-        if not self.app_guid:
+        if not self.app_guid or self.app_guid_is_local:
             # 17 characters, RKDRD + 12: the same shape the cloud returns and
-            # the MQTT username/HMAC expect.
+            # the MQTT username/HMAC expect.  Warning on purpose: setup keeps
+            # working, but push and command acks may not.
             self.app_guid = "RKDRD" + uuid.uuid4().hex[:12]
+            self.app_guid_is_local = True
+            _LOGGER.warning(
+                "Could not obtain an app guid from the cloud; using a local "
+                "placeholder (%s) for this session. Push updates and command "
+                "acks may not arrive until the next successful setup.",
+                self.app_guid,
+            )
         return self.app_guid
 
     async def async_bind_app_guid(self, *, _ensure: bool = True) -> None:
@@ -586,6 +669,12 @@ class RokiClient:
         """
         guid = await self.async_get_app_guid()
         if not guid or not self.user_id:
+            return
+        if self.app_guid_is_local:
+            # Binding an invented id would attach this account to a guid no
+            # client will ever connect with; skip it and let the next setup
+            # try again with a real one.
+            _LOGGER.debug("Skipping app guid bind: guid is a local placeholder")
             return
         try:
             await self._request(

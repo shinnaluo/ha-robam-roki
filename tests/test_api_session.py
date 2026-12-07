@@ -12,7 +12,9 @@ instead of parking CI.
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
+import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -230,3 +232,156 @@ def test_the_open_callback_runs_before_the_first_payload() -> None:
     opened, events = _drain(['data: {"deviceId": "R8229000000000000"}', ""])
     assert opened is True
     assert events == [{"deviceId": "R8229000000000000"}]
+
+
+# -- the app guid --------------------------------------------------------
+
+
+class _NoGuidSession(_Session):
+    """Answers ``/app/guid/get`` without an ``appGuid``, like the cloud sometimes does."""
+
+    def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+        if str(url).split("?")[0].endswith("/app/guid/get"):
+            self.calls.append("app/guid/get")
+            return _Response({"rc": 0})
+        return super().request(method, url, **kwargs)
+
+
+def test_a_missing_app_guid_is_flagged_and_retried() -> None:
+    """A local placeholder is a working fallback, but it must not stick.
+
+    The cloud returns a real ``appGuid`` for the account later; caching the
+    local one forever would keep every push routed to an instance that does
+    not exist.
+    """
+
+    async def scenario() -> None:
+        session = _NoGuidSession()
+        client = _client(session)
+        first = await client.async_get_app_guid()
+        assert client.app_guid_is_local is True
+        assert first.startswith("RKDRD") and len(first) > 5
+        await client.async_get_app_guid()
+        assert session.calls.count("app/guid/get") == 2
+
+    _run(scenario)
+
+
+def test_a_local_guid_is_never_bound() -> None:
+    """Binding a made-up guid only produces an error the user cannot act on."""
+
+    async def scenario() -> None:
+        session = _NoGuidSession()
+        client = _client(session)
+        await client.async_ensure_token()
+        assert not any(call.endswith("/api/app/user/bind") for call in session.calls)
+
+    _run(scenario)
+
+
+def test_a_real_guid_is_not_flagged_local() -> None:
+    async def scenario() -> None:
+        client = _client(_Session())
+        await client.async_get_app_guid()
+        assert client.app_guid_is_local is False
+
+    _run(scenario)
+
+
+# -- what the token endpoint is asked for --------------------------------
+
+
+class _FormSession(_Session):
+    """Decrypts the login body so the grant and password can be read back."""
+
+    def __init__(self, *, expires_in: int = 3600, refresh_ok: bool = True) -> None:
+        super().__init__(expires_in=expires_in)
+        self.refresh_ok = refresh_ok
+        self.forms: list[dict[str, Any]] = []
+
+    def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+        path = str(url).split("?")[0]
+        if path.endswith("/oauth/token"):
+            form = _decode_form(kwargs.get("data"))
+            self.forms.append(form)
+            if form.get("grant_type") == api.GRANT_TYPE_REFRESH and not self.refresh_ok:
+                # The cloud answers a bad refresh token with a non-zero rc, not
+                # a 4xx, so the fallback lives in the body.
+                return _Response({"rc": 107, "msg": "refresh token invalid"})
+            self.calls.append(path)
+            return _Response(
+                {
+                    "rc": 0,
+                    "access_token": "tok",
+                    "token_type": "bearer",
+                    "refresh_token": "ref",
+                    "expires_in": self.expires_in,
+                }
+            )
+        return super().request(method, url, **kwargs)
+
+
+def _decode_form(body: Any) -> dict[str, Any]:
+    """Undo ``data=<b64>`` as ``_request`` builds it (base64 applied twice)."""
+    raw = body.decode() if isinstance(body, bytes) else str(body)
+    cipher = base64.b64decode(base64.b64decode(raw.split("data=", 1)[1]))
+    return json.loads(api._aes_decrypt(cipher))
+
+
+def test_the_refresh_token_is_tried_before_the_password() -> None:
+    async def scenario() -> None:
+        session = _FormSession()
+        client = _client(session)
+        await client.async_ensure_token()
+        client.expires_at = 0.0
+        client.refresh_token = "ref"
+        await client.async_ensure_token()
+        assert [form["grant_type"] for form in session.forms] == [
+            api.GRANT_TYPE,
+            api.GRANT_TYPE_REFRESH,
+        ]
+
+    _run(scenario)
+
+
+def test_an_unsupported_refresh_falls_back_and_is_not_retried() -> None:
+    """A cloud that rejects refresh must cost one extra call, once."""
+
+    async def scenario() -> None:
+        session = _FormSession(refresh_ok=False)
+        client = _client(session)
+        await client.async_ensure_token()
+        for _ in range(2):
+            client.expires_at = 0.0
+            client.refresh_token = "ref"
+            await client.async_ensure_token()
+            assert client.token_valid is True
+        grants = [form["grant_type"] for form in session.forms]
+        assert grants == [
+            api.GRANT_TYPE,
+            api.GRANT_TYPE_REFRESH,
+            api.GRANT_TYPE,
+            api.GRANT_TYPE,
+        ]
+
+    _run(scenario)
+
+
+def test_a_stored_digest_is_not_hashed_twice() -> None:
+    """The entry keeps the md5 digest; only plaintext may be hashed."""
+
+    async def scenario() -> None:
+        digest = "5ebe2294ecd0e0f08eab7690d2a6ee69"
+        session = _FormSession()
+        client = api.RokiClient(
+            session, "13800000000", digest, password_is_hashed=True
+        )
+        await client.async_ensure_token()
+        assert session.forms[0]["password"] == digest
+
+        session = _FormSession()
+        client = _client(session)
+        await client.async_ensure_token()
+        assert session.forms[0]["password"] == digest
+
+    _run(scenario)

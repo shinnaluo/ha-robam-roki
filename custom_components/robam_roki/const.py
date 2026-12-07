@@ -9,6 +9,9 @@ DOMAIN = "robam_roki"
 
 CONF_PHONE = "phone"
 CONF_PASSWORD = "password"
+#: The MD5 digest the login endpoint expects, which is what we store.  The
+#: plaintext ``password`` key is only read once, to migrate old entries.
+CONF_PASSWORD_HASH = "password_hash"
 CONF_DEVICES = "devices"
 CONF_USER_ID = "user_id"
 CONF_DEVICE_TOKEN = "device_token"
@@ -24,7 +27,10 @@ CONF_SCAN_INTERVAL = "scan_interval"
 CONF_ENABLE_SSE = "enable_sse"
 
 DEFAULT_MAX_LEVEL = 3
-DEFAULT_SCAN_INTERVAL = 30
+#: One REST request per device per interval, so the default is deliberately
+#: unhurried: SSE/MQTT push carries the real-time updates, the poll is only a
+#: safety net (and the sole source for devices without push).
+DEFAULT_SCAN_INTERVAL = 60
 DEFAULT_ENABLE_SSE = True
 
 # Countdown range in minutes.  The protocol carries FanTime as one unsigned
@@ -72,6 +78,11 @@ COUNTDOWN_TOLERANCE_MINUTES = 1
 # six consecutive failures (AbsDevice.onCheckConnection) at a 2 s foreground /
 # 10 s background poll, i.e. roughly 12-60 s.
 OFFLINE_AFTER_POLLS = 6
+
+# Legacy (MQTT) hoods do not push: command 130 is the poll, so this interval is
+# the update rate for them and must stay short.  It is deliberately independent
+# of the REST scan interval, which is a safety net rather than a primary source.
+MQTT_POLL_SECONDS = 10.0
 
 # Fallback level ladder for models the table below does not know.
 DEFAULT_LEVELS = [1, 2, 3]

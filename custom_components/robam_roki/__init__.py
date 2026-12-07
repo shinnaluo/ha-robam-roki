@@ -14,7 +14,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import RokiAuthError, RokiClient, RokiError
+from .api import RokiAuthError, RokiClient, RokiError, hash_password
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_APP_GUID,
@@ -22,6 +22,7 @@ from .const import (
     CONF_DEVICES,
     CONF_ENABLE_SSE,
     CONF_PASSWORD,
+    CONF_PASSWORD_HASH,
     CONF_PHONE,
     CONF_REFRESH_TOKEN,
     CONF_SCAN_INTERVAL,
@@ -52,6 +53,10 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 _BUILTIN_PROFILES_DIR = Path(__file__).parent / "profiles"
 #: User profiles, relative to the Home Assistant configuration directory.
 _USER_PROFILES_PATH = ("robam_roki", "profiles")
+#: Everything the integration writes lives under this directory.
+_ARTIFACT_ROOT = ("robam_roki",)
+#: Drafts are the regenerable output of the learning flow, not user files.
+_DRAFT_PATTERN = "draft-*.yaml"
 
 
 @dataclass
@@ -111,11 +116,14 @@ def _load_profiles(hass: HomeAssistant) -> list[FullProfile]:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: RokiConfigEntry) -> bool:
+    """Set up one account."""
+    _migrate_stored_password(hass, entry)
     session = async_get_clientsession(hass)
     client = RokiClient(
         session,
         entry.data.get(CONF_PHONE),
-        entry.data.get(CONF_PASSWORD),
+        entry.data.get(CONF_PASSWORD_HASH),
+        password_is_hashed=True,
     )
     client.restore(
         access_token=entry.data.get(CONF_ACCESS_TOKEN),
@@ -217,6 +225,78 @@ async def async_unload_entry(hass: HomeAssistant, entry: RokiConfigEntry) -> boo
     return unload_ok
 
 
+async def async_remove_entry(hass: HomeAssistant, entry: RokiConfigEntry) -> None:
+    """Delete what this integration generated and report what is left.
+
+    A stale ``<config>/robam_roki/`` directory is not harmless: drafts are
+    loaded as user profiles, so a half-finished experiment from an old install
+    silently changes the behaviour of the next one.  Drafts are deleted here;
+    hand-written profiles, fixtures and exports are the user's own files and
+    are left alone, with a notification saying where they are.
+    """
+    root = Path(hass.config.path(*_ARTIFACT_ROOT))
+    removed, leftover = await hass.async_add_executor_job(_remove_drafts, root)
+    _LOGGER.info(
+        "Removed %d generated draft(s); %d file(s) left under %s",
+        removed,
+        leftover,
+        root,
+    )
+    if not leftover:
+        return
+    try:
+        from homeassistant.components import persistent_notification
+
+        persistent_notification.async_create(
+            hass,
+            f"集成已删除，并清掉了 {removed} 个自动生成的草稿。\n"
+            f"`{root}` 下还留有 {leftover} 个文件（你自己写的 profile、"
+            "fixtures 和 exports），它们不会再被读取，可以手动删除。",
+            title="ROBAM ROKI 已卸载",
+        )
+    except Exception:  # noqa: BLE001 - a notification must not fail removal
+        _LOGGER.debug("could not create the removal notification", exc_info=True)
+
+
+def _remove_drafts(root: Path) -> tuple[int, int]:
+    """Remove ``draft-*.yaml`` under ``root/profiles``; count what is left."""
+    removed = 0
+    profiles = root / "profiles"
+    if profiles.is_dir():
+        for path in sorted(profiles.glob(_DRAFT_PATTERN)):
+            if not path.is_file():
+                continue
+            try:
+                path.unlink()
+            except OSError as err:
+                _LOGGER.debug("could not remove %s: %s", path, err)
+                continue
+            removed += 1
+    leftover = 0
+    if root.is_dir():
+        for path in root.rglob("*"):
+            if path.is_file():
+                leftover += 1
+    return removed, leftover
+
+
+def _migrate_stored_password(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Replace a plaintext password with the login digest (one-time, idempotent).
+
+    Entries created before 0.7.0 kept the password in ``.storage``.  The digest
+    is what the token endpoint expects anyway, so storing it removes the
+    plaintext without adding a second format.
+    """
+    if CONF_PASSWORD not in entry.data:
+        return
+    data = dict(entry.data)
+    plain = data.pop(CONF_PASSWORD, None)
+    if plain and not data.get(CONF_PASSWORD_HASH):
+        data[CONF_PASSWORD_HASH] = hash_password(str(plain))
+    hass.config_entries.async_update_entry(entry, data=data)
+    _LOGGER.debug("Migrated the stored password to its login digest")
+
+
 def _store_session(hass: HomeAssistant, entry: ConfigEntry, client: RokiClient) -> None:
     data = {
         **entry.data,
@@ -226,7 +306,11 @@ def _store_session(hass: HomeAssistant, entry: ConfigEntry, client: RokiClient) 
         CONF_TOKEN_EXPIRES_AT: client.expires_at,
         CONF_USER_ID: client.user_id,
         CONF_DEVICE_TOKEN: client.device_token,
-        CONF_APP_GUID: client.app_guid,
+        CONF_APP_GUID: (
+            client.app_guid
+            if not getattr(client, "app_guid_is_local", False)
+            else entry.data.get(CONF_APP_GUID)
+        ),
     }
     if data != dict(entry.data):
         hass.config_entries.async_update_entry(entry, data=data)
