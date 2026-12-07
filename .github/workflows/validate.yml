@@ -1,4 +1,4 @@
-﻿name: Validate & Test
+name: Validate & Test
 
 on:
   push:
@@ -74,15 +74,17 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest pytest-asyncio cryptography aiohttp yarl pyyaml
+          pip install pytest pytest-asyncio cryptography aiohttp yarl pyyaml pytest-cov
 
       - name: Check changed profiles have fixtures
         run: |
           python tools/check_fixtures.py --base HEAD~1 --head HEAD
 
-      - name: Run tests
+      # ``--cov`` reads its source list and threshold from pyproject.toml, which
+      # also lists the modules that only a real Home Assistant can exercise.
+      - name: Run tests with the coverage gate
         run: |
-          pytest tests/
+          pytest tests/ --cov
 
   # The offline suite stubs Home Assistant, so it cannot see a coordinator built
   # without config_entry, a platform that never forwards, or an entity that never

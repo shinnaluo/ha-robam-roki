@@ -89,6 +89,12 @@ sensors:
 
 取值顺序：`keys` 里第一个非空属性 → `type` 转换 → `scale` → `map`（未命中 → `default`）。
 
+> **关于「工作状态」的取值口径（0.9.0 起明确）**
+>
+> 内置驱动（油烟机、烤箱/蒸箱）的 `work_status` 传感器发布机器值（`off` / `on` / `delayed_off`，`idle` / `cooking` / `preheating` …），中文只出现在翻译层，这样自动化可以直接比较。
+>
+> profile 定义的传感器**没有翻译层**：`map` 是唯一的显示环节，写什么就原样显示什么。所以内置的 `profiles/stove.yaml`、`dishwasher.yaml` 里保留的是中文映射（`0: 关火` 这类），不要去对齐成英文机器值——那只会让界面变成英文。若你希望 profile 设备也能被自动化稳定比较，请在 `map` 里用英文/机器值，或另建一个 `type: int` 的原始值传感器供自动化使用。
+
 ### 4.4 binary_sensors 条目
 
 | 字段 | 类型 | 说明 |

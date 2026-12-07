@@ -386,11 +386,16 @@ class _OptInCoordinator(_FakeCoordinator):
         return True
 
 
-def test_unverified_controls_can_be_opted_into() -> None:
+def test_opting_in_does_not_resurrect_the_unsupported_rest_countdown() -> None:
+    # The REST countdown is not merely unverified, it is unimplemented, so
+    # "allow unverified controls" must not bring back a slider that can only
+    # raise.  A real unverified command would still be what the option is for.
     coordinator = _OptInCoordinator([REST_HOOD])
-    entities = _setup(number, coordinator)
-    assert len(entities) == 1
-    assert entities[0]._device_id == REST_HOOD["guid"]
+    assert _setup(number, coordinator) == []
+
+    # The MQTT countdown is verified, so it exists with or without the option.
+    mqtt = _OptInCoordinator([MQTT_HOOD])
+    assert len(_setup(number, mqtt)) == 1
 
 
 def test_setup_sends_no_commands() -> None:

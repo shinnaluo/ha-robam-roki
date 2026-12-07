@@ -46,13 +46,17 @@ from .const import (
     DEFAULT_COUNTDOWN_AUTO_OFF,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
-    LEARN_DEFAULT_SECONDS,
-    LEARN_MAX_SECONDS,
+    IDLE_POLL_MAX_SECONDS,
+    IDLE_POLL_STRIKES,
+    IDLE_POLL_STRETCH_PLAIN,
+    IDLE_POLL_STRETCH_SSE,
+    IDLE_WORK_STATUSES,
     MAX_COUNTDOWN_MINUTES,
     MQTT_POLL_SECONDS,
     OFFLINE_AFTER_POLLS,
 )
 from . import learn
+from .coordinator_learn import LearnMixin
 from .mqtt import (
     CMD_FAN_LEVEL,
     CMD_FAN_LIGHT,
@@ -202,7 +206,7 @@ _device_from_topic = learn.device_from_topic
 _snapshot_diff = learn.snapshot_diff
 
 
-class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
+class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     """Poll the hood properties and merge SSE pushes."""
 
     def __init__(
@@ -257,6 +261,8 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Set once when the cloud answers none of the devices in a batched
         # property request; the rest of the run polls one device at a time.
         self._batch_unsupported = False
+        # Idle back-off: consecutive polls that found the whole fleet quiet.
+        self._idle_strikes = 0
 
     @property
     def device_ids(self) -> list[str]:
@@ -316,6 +322,31 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         relaxing the REST interval must not slow it down.
         """
         return max(5.0, MQTT_POLL_SECONDS)
+
+    def polling_summary(self) -> dict[str, Any]:
+        """How the property endpoint is being asked, for diagnostics.
+
+        The batched form is undocumented and cannot be verified without a live
+        account, so the only way to tell "batch works here" from "the cloud
+        refused it once and we fell back" is to publish the decision.
+        """
+        latched = bool(self.__dict__.get("_batch_unsupported"))
+        supports = getattr(self.client, "supports_batch", False) is True
+        polled = sum(1 for guid in self.device_ids if self._should_poll(guid, {}))
+        if not supports:
+            mode = "per-device"
+        elif latched:
+            mode = "per-device (batch refused, latched)"
+        elif polled > 1:
+            mode = "batch"
+        else:
+            mode = "single"
+        return {
+            "mode": mode,
+            "supports_batch": supports,
+            "batch_unsupported": latched,
+            "polled_devices": polled,
+        }
 
     def online_details(self, device_id: str) -> dict[str, Any]:
         """Diagnostics explaining how :meth:`online_state` was decided."""
@@ -384,7 +415,66 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
         self._persist_session()
         self._schedule_online_refresh()
+        self._apply_poll_interval(data)
         return data
+
+    def _fleet_is_idle(self, data: dict[str, dict[str, Any]]) -> bool:
+        """Whether every polled hood is off with nothing to watch.
+
+        Only REST devices are considered: MQTT hoods are polled on their own
+        fixed cadence and are unaffected by this decision.
+        """
+        polled = [guid for guid in self.device_ids if self.is_rest_device(guid)]
+        if not polled:
+            return False
+        for guid in polled:
+            state = data.get(guid)
+            if not state:
+                return False
+            if guid in self._countdowns:
+                return False
+            status = state.get("work_status", state.get("workStatus"))
+            if str(status).lower() not in IDLE_WORK_STATUSES:
+                return False
+            timing = state.get("timing", state.get("remainingTime"))
+            if timing not in (None, 0, "0"):
+                return False
+        return True
+
+    def _apply_poll_interval(self, data: dict[str, dict[str, Any]]) -> None:
+        """Stretch the poll interval while the whole fleet sits idle."""
+        base = self.__dict__.get("_base_interval")
+        if base is None:
+            base = self.update_interval or timedelta(
+                seconds=DEFAULT_SCAN_INTERVAL
+            )
+            self._base_interval = base
+        if self._fleet_is_idle(data):
+            self._idle_strikes += 1
+        else:
+            self._idle_strikes = 0
+
+        if self._idle_strikes >= IDLE_POLL_STRIKES:
+            stretch = (
+                IDLE_POLL_STRETCH_SSE if self._sse_connected
+                else IDLE_POLL_STRETCH_PLAIN
+            )
+            target = base * stretch
+            ceiling = timedelta(
+                seconds=max(IDLE_POLL_MAX_SECONDS, base.total_seconds())
+            )
+            target = min(target, ceiling)
+        else:
+            target = base
+
+        if target != self.update_interval:
+            _LOGGER.debug(
+                "Poll interval %s -> %s (%s)",
+                self.update_interval,
+                target,
+                "idle fleet" if target > base else "fleet active",
+            )
+            self.update_interval = target
 
     def _batch_polling_enabled(self) -> bool:
         """Whether the cloud is asked for all polled devices in one request."""
@@ -890,191 +980,16 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def _coerce_short_frame_timing(
         self, device_id: str, properties: dict[str, Any]
     ) -> dict[str, Any]:
-        """Reinterpret a short-frame 2 as the countdown while one is running."""
+        """Reinterpret a short-frame 2 as the countdown while one is running.
+
+        The decision lives in CountdownBook, which owns the timer state; this
+        used to be duplicated here and the stale copy called a helper that had
+        moved into countdown.py, so the name only survived because nothing
+        called it.
+        """
         return self._book().coerce_short_frame_timing(device_id, properties)
 
-    def _countdown_known_positive(self, device_id: str) -> bool:
-        properties = (self.__dict__.get("data") or {}).get(device_id) or {}
-        return self._book().known_positive(
-            device_id, as_int(properties.get("timing"), 0)
-        )
-
-    def _countdown_known_positive(self, device_id: str) -> bool:
-        state = self._state("_countdowns").get(device_id)
-        if state is not None and self._remaining_minutes(state) > 0:
-            return True
-        if self._state("_last_positive_timing").get(device_id, 0) > 0:
-            return True
-        properties = (self.__dict__.get("data") or {}).get(device_id) or {}
-        return as_int(properties.get("timing"), 0) > 0
-
-    # -- learning mode (passive capture of the App's commands) ------------
-
-    def learn_active(self) -> bool:
-        return self.__dict__.get("_learn") is not None
-
-    def learn_start(
-        self, device_id: str, duration: int = LEARN_DEFAULT_SECONDS
-    ) -> dict[str, Any]:
-        """Start passively recording the frames the official App sends."""
-        if self.learn_active():
-            raise RokiApiError(
-                "learning already running for another device"
-            )
-        seconds = max(1, min(LEARN_MAX_SECONDS, int(duration)))
-        properties = self._snapshot_for(device_id)
-        state = learn.new_session(
-            device_id,
-            properties,
-            seconds,
-            now=self._now(),
-            monotonic=time.monotonic(),
-        )
-        seconds = state["seconds"]
-        self._learn = state
-        self._state("_learned_groups").pop(device_id, None)
-        state["cancel"] = self._schedule_learn_timeout(seconds)
-        name = self.device_info_for(device_id).get("name") or device_id
-        self._notify(
-            f"已开始学习 {name}（最长 {seconds} 秒，到时间会自动结束，"
-            "也可以手动提前结束）。\n"
-            "现在用官方 App 操作你要的功能；学习期间不会发送任何命令。",
-            title="ROBAM ROKI 学习模式",
-        )
-        return {
-            "device_id": device_id,
-            "expires_at": state["deadline"].isoformat(),
-        }
-
-    def _schedule_learn_timeout(self, seconds: int) -> Any | None:
-        """Schedule the auto-stop with the real Home Assistant helper.
-
-        HomeAssistant has no async_call_later method (the first real-device
-        run failed with "Unknown error" because of that); the helper lives in
-        homeassistant.helpers.event and is imported lazily so the offline test
-        harness can skip it.
-        """
-        try:
-            from homeassistant.helpers.event import async_call_later
-        except ImportError:  # offline test harness without the helper
-            return None
-        return async_call_later(
-            self.hass, seconds, self._async_learn_timeout
-        )
-
-    async def _async_learn_timeout(self, now: Any = None) -> None:
-        """The duration elapsed: stop the session through the shared path."""
-        if self.learn_active():
-            await self.learn_stop()
-
-    def _clear_learn_session(self) -> None:
-        """Drop the buffer and its timer (reload, unload, or stop)."""
-        state = self.__dict__.get("_learn")
-        self._learn = None
-        if state is None:
-            return
-        cancel = state.get("cancel")
-        if cancel is not None:
-            try:
-                cancel()
-            except Exception:
-                _LOGGER.debug(
-                    "cancelling the learning timer failed", exc_info=True
-                )
-
-    async def learn_stop(
-        self, device_id: str | None = None
-    ) -> dict[str, Any]:
-        """Finish the session, group the frames and return the actions."""
-        state = self.__dict__.get("_learn")
-        if state is None:
-            return {"device_id": None, "actions": []}
-        if device_id is not None and str(device_id) != str(state["guid"]):
-            raise RokiApiError("learning is running for a different device")
-        self._clear_learn_session()
-        self._close_learn_group(state)
-        self._state("_learned_groups")[str(state["guid"])] = list(
-            state["groups_detail"]
-        )
-        actions = learn.result_actions(state)
-        self._notify(
-            learn.result_text(
-                self._device_name(str(state["guid"])),
-                str(state["guid"]),
-                actions,
-                truncated=bool(state.get("truncated")),
-            ),
-            title="ROBAM ROKI 学习模式",
-        )
-        return {
-            "device_id": state["guid"],
-            "actions": actions,
-            "truncated": bool(state.get("truncated")),
-        }
-
-    def learned_controls(self, device_id: str) -> list[dict[str, Any]]:
-        """The last learning session's groups, grouped for the drafter.
-
-        Memory only: a reload clears them, so the draft must be generated in
-        the same session that learned the actions.
-        """
-        groups = self._state("_learned_groups").get(device_id) or []
-        return [
-            {
-                "frames": [dict(frame) for frame in group.get("frames", [])],
-                "observed": dict(group.get("observed") or {}),
-            }
-            for group in groups
-        ]
-
-    def _record_learn_frame(self, topic: str, payload: bytes) -> None:
-        """Hand one inbound frame to the learn buffer, if a session runs."""
-        state = self.__dict__.get("_learn")
-        if state is None:
-            return
-        client = self.__dict__.get("client")
-        learn.record_frame(
-            state,
-            topic,
-            payload,
-            snapshot=self._snapshot_for(str(state["guid"])),
-            app_guid=str(getattr(client, "app_guid", "") or "") or None,
-        )
-
-    def _snapshot_for(self, device_id: str) -> dict[str, Any] | None:
-        """The properties the coordinator currently holds for a device.
-
-        ``None`` when it holds none at all (no seed data yet, or every poll for
-        it just failed): an empty dict would be read as "the appliance reports
-        nothing", and the learning diff would then claim every property had
-        been cleared.
-        """
-        data = self.__dict__.get("data") or {}
-        if device_id not in data:
-            return None
-        return dict(data[device_id] or {})
-
-    def _close_learn_group(self, state: dict[str, Any]) -> None:
-        """Attach the property diff observed at the end of the current group."""
-        learn.close_group(state, self._snapshot_for(str(state["guid"])))
-
-    def _device_name(self, device_id: str) -> str:
-        return self.device_info_for(device_id).get("name") or device_id
-
-    def _notify(self, message: str, *, title: str) -> None:
-        """Create a persistent notification without depending on HA at import."""
-        try:
-            from homeassistant.components import persistent_notification
-        except ImportError:  # offline test harness without the component
-            return
-        try:
-            persistent_notification.async_create(
-                self.hass, message, title=title
-            )
-        except Exception:
-            _LOGGER.debug(
-                "could not create a learning notification", exc_info=True
-            )
+    # -- learning mode lives in coordinator_learn.LearnMixin --------------
 
     async def _async_mqtt_command(
         self,

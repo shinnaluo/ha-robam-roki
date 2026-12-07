@@ -87,6 +87,24 @@ OFFLINE_AFTER_POLLS = 6
 # of the REST scan interval, which is a safety net rather than a primary source.
 MQTT_POLL_SECONDS = 10.0
 
+# An idle fleet (everything off, no countdown to watch) is polled less often so
+# a house sitting quiet does not ask the cloud 1440 times a day.  With SSE up
+# the pushes still deliver changes immediately, so the poll is only a safety
+# net and can be stretched further than when it *is* the only source.
+IDLE_POLL_STRETCH_SSE = 3
+IDLE_POLL_STRETCH_PLAIN = 2
+# Consecutive idle polls required before stretching, so a hood that flickers
+# between off and standby cannot make the interval oscillate.
+IDLE_POLL_STRIKES = 2
+# Ceiling for the stretched interval, in seconds.
+IDLE_POLL_MAX_SECONDS = 300
+# Raw work-status values that mean "nothing is running".  Both the numeric
+# form from the property endpoint and the ENUM the drivers expose are listed,
+# plus the profile maps' Chinese labels, since profiles report those verbatim.
+IDLE_WORK_STATUSES = frozenset(
+    {"0", "off", "idle", "standby", "关机", "待机", "关火"}
+)
+
 # Fallback level ladder for models the table below does not know.
 DEFAULT_LEVELS = [1, 2, 3]
 

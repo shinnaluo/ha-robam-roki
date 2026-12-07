@@ -11,6 +11,7 @@ the gear the hood is actually running on.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import importlib.util
 import sys
 import time
@@ -192,6 +193,8 @@ def _make_coordinator(devices: list[dict[str, Any]], scan_interval: int = 30) ->
     instance._sse_task = None
     instance._mqtt_task = None
     instance._stopping = False
+    instance._countdowns = {}
+    instance._idle_strikes = 0
     return instance
 
 
@@ -674,3 +677,86 @@ def test_one_device_is_never_batched():
 
     assert instance.client.batch_calls == []
     assert instance.client.polls == [REST_GUID]
+
+
+# -- idle back-off ------------------------------------------------------
+
+IDLE_STATE = {"workStatus": 0, "fanLevel": 0, "remainingTime": 0}
+ACTIVE_STATE = {"workStatus": 2, "fanLevel": 2, "remainingTime": 0}
+
+
+def _idle_coordinator(state=None, *, scan_interval=30, sse=True):
+    """A REST-only coordinator whose cloud answers ``state`` every poll."""
+    payload = dict(state or IDLE_STATE)
+    instance = _batch_coordinator(
+        batch={REST_GUID: payload, OTHER_REST["guid"]: dict(payload)},
+    )
+    instance.update_interval = datetime.timedelta(seconds=scan_interval)
+    instance._sse_connected = sse
+    return instance
+
+
+def test_a_quiet_fleet_is_polled_less_often():
+    # Two consecutive idle polls are what authorise the stretch; the first one
+    # only records a strike, so a hood that flickers cannot make it oscillate.
+    instance = _idle_coordinator()
+    asyncio.run(instance._async_update_data())
+    assert instance.update_interval == datetime.timedelta(seconds=30)
+
+    asyncio.run(instance._async_update_data())
+    assert instance.update_interval == datetime.timedelta(
+        seconds=30 * const.IDLE_POLL_STRETCH_SSE
+    )
+
+
+def test_without_sse_the_stretch_is_shorter():
+    # With pushes delivering changes the poll is a safety net; without them it
+    # is the only source, so it may only be stretched half as far.
+    instance = _idle_coordinator(sse=False)
+    asyncio.run(instance._async_update_data())
+    asyncio.run(instance._async_update_data())
+    assert instance.update_interval == datetime.timedelta(
+        seconds=30 * const.IDLE_POLL_STRETCH_PLAIN
+    )
+
+
+def test_a_running_hood_keeps_the_normal_interval():
+    instance = _idle_coordinator(ACTIVE_STATE)
+    for _ in range(4):
+        asyncio.run(instance._async_update_data())
+    assert instance.update_interval == datetime.timedelta(seconds=30)
+
+
+def test_an_armed_countdown_keeps_the_normal_interval():
+    # While a countdown is being watched the poll is what confirms the shut-off
+    # actually happened, so it must not slow down.
+    instance = _idle_coordinator()
+    instance._countdowns[REST_GUID] = object()
+    for _ in range(4):
+        asyncio.run(instance._async_update_data())
+    assert instance.update_interval == datetime.timedelta(seconds=30)
+
+
+def test_the_fleet_coming_back_resumes_the_normal_interval():
+    instance = _idle_coordinator()
+    asyncio.run(instance._async_update_data())
+    asyncio.run(instance._async_update_data())
+    assert instance.update_interval > datetime.timedelta(seconds=30)
+
+    instance.client.batch = {
+        REST_GUID: dict(ACTIVE_STATE),
+        OTHER_REST["guid"]: dict(ACTIVE_STATE),
+    }
+    asyncio.run(instance._async_update_data())
+    assert instance.update_interval == datetime.timedelta(seconds=30)
+
+
+def test_the_stretch_has_a_ceiling():
+    # A user who already runs a slow interval must not end up slower than the
+    # documented ceiling just because the fleet is idle.
+    instance = _idle_coordinator(scan_interval=200)
+    asyncio.run(instance._async_update_data())
+    asyncio.run(instance._async_update_data())
+    assert instance.update_interval == datetime.timedelta(
+        seconds=const.IDLE_POLL_MAX_SECONDS
+    )

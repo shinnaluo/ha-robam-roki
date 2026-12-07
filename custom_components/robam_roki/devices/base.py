@@ -158,14 +158,25 @@ class RokiDeviceDriver:
         """
         return {}
 
+    def unsupported_capabilities(self) -> frozenset[str]:
+        """Capabilities this particular device cannot use, whatever the table says.
+
+        A command can be right for the category and still be unavailable on one
+        transport (the MQTT hood's countdown has no IoT equivalent yet).  Those
+        stay in ``commands()`` -- the draft and the docs read that table -- but
+        are removed here so no platform builds an entity that can only raise.
+        """
+        return frozenset()
+
     @property
     def capabilities(self) -> frozenset[str]:
         """What this device can do, derived from commands().
 
         Derived rather than declared so the two can never disagree: the command
-        table is the single source of truth for platform gating.
+        table is the single source of truth for platform gating, minus what this
+        device cannot use at all.
         """
-        return frozenset(self.commands())
+        return frozenset(self.commands()) - self.unsupported_capabilities()
 
     def available_capabilities(
         self, *, allow_unverified: bool = False
@@ -175,10 +186,14 @@ class RokiDeviceDriver:
         An unverified command stays declared in commands() but is hidden from
         the UI unless the user explicitly enables experimental controls.
         """
+        unsupported = self.unsupported_capabilities()
         if allow_unverified:
-            return self.capabilities
-        return frozenset(
-            name for name, spec in self.commands().items() if spec.verified
+            return frozenset(self.commands()) - unsupported
+        return (
+            frozenset(
+                name for name, spec in self.commands().items() if spec.verified
+            )
+            - unsupported
         )
 
     def sensors(self) -> list[SensorSpec]:

@@ -198,3 +198,60 @@ async def test_removing_the_entry_deletes_only_the_drafts(
         assert export.exists(), "an export must survive"
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_a_rest_hood_gets_no_countdown_entity(hass, monkeypatch) -> None:
+    """The countdown command is unimplemented on this transport.
+
+    The fake reports ``timing: 20``, so a driver that still declared the
+    capability would create a slider that can only raise when moved.
+    """
+    writes: list[dict] = []
+    entry = await _setup(hass, monkeypatch, writes)
+
+    numbers = [
+        state.entity_id
+        for state in hass.states.async_all("number")
+        if state.entity_id.startswith("number.")
+    ]
+    assert numbers == [], numbers
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_diagnostics_are_redacted_and_report_the_poll_mode(
+    hass, monkeypatch
+) -> None:
+    """The download has to be safe to share in a bug report.
+
+    This is the only place the real serialiser runs: the offline suite stubs
+    Home Assistant away, so a key added here but missed by the redaction table
+    would go unnoticed until a user pasted their diagnostics in public.
+    """
+    import json
+
+    from custom_components.robam_roki.diagnostics import (
+        async_get_config_entry_diagnostics,
+    )
+
+    writes: list[dict] = []
+    entry = await _setup(hass, monkeypatch, writes)
+
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    dumped = json.dumps(diagnostics, ensure_ascii=False, default=str)
+
+    assert "13800000000" not in dumped
+    assert "5f4dcc3b5aa765d61d8327deb882cf99" not in dumped
+    assert "test-token" not in dumped
+    # The polling decision is what a batch fallback looks like from the outside.
+    assert diagnostics["coordinator"]["polling"]["mode"] in {
+        "batch",
+        "per-device",
+        "per-device (batch refused, latched)",
+        "single",
+    }
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+

@@ -22,6 +22,17 @@ def _mask_guid(guid: str | None) -> str | None:
     return mask_guid(guid)
 
 
+def _polling_summary(coordinator: Any) -> dict[str, Any]:
+    """The coordinator's polling decision, tolerant of test doubles."""
+    summary = getattr(coordinator, "polling_summary", None)
+    if not callable(summary):
+        return {}
+    try:
+        return dict(summary())
+    except Exception:  # noqa: BLE001 - diagnostics must never fail the export
+        return {}
+
+
 def _sanitize_device_data(raw_device: dict[str, Any]) -> dict[str, Any]:
     """Sanitize raw device representation."""
     cleaned = dict(raw_device)
@@ -74,6 +85,7 @@ async def async_get_config_entry_diagnostics(
             "sse_connected": coordinator._sse_connected,
             "mqtt_connected": coordinator._mqtt_connected,
             "enable_sse": coordinator.enable_sse,
+            "polling": _polling_summary(coordinator),
             "data": sanitized_coordinator_data,
         },
         "devices": sanitized_devices,

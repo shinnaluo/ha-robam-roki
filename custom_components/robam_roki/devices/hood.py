@@ -52,20 +52,27 @@ class HoodDriver(RokiDeviceDriver):
         super().__init__(coordinator, device)
         self.model_levels = known_levels_for_model(self.dt)
 
+    def unsupported_capabilities(self) -> frozenset[str]:
+        """The countdown exists only on the MQTT transport.
+
+        The app calls ``set_air_fresh`` on IoT/REST hoods, which looks like a
+        ventilation helper rather than a countdown; until that is verified on
+        real hardware the coordinator refuses it, so a REST hood must not offer
+        the entity at all (an always-raising slider is worse than no slider).
+        The command stays in ``commands()`` for the MQTT case.
+        """
+        if self.coordinator.is_rest_device(self.device_id):
+            return frozenset({"timing"})
+        return frozenset()
+
     def commands(self) -> dict[str, CommandSpec]:
         """Commands the hood accepts, keyed by capability.
 
         power/light write a status property, level invokes function 134 and
         timing invokes function 144 (level + minutes) -- exactly the write
-        paths the coordinator already drives.
+        paths the coordinator already drives.  ``timing`` is gated per transport
+        by ``unsupported_capabilities``.
         """
-        # TODO(P3): the REST/IoT countdown is not implemented -- the
-        # coordinator raises "Countdown is not supported for this device
-        # model" -- so a REST hood should advertise no timing capability.
-        # P0 keeps declaring it so the existing countdown number entity keeps
-        # being generated on both transports (zero behaviour change); the
-        # spec is marked unverified for REST until P3 gates the capability.
-        rest = bool(self.coordinator.is_rest_device(self.device_id))
         return {
             "power": CommandSpec(
                 kind="property",
@@ -82,7 +89,6 @@ class HoodDriver(RokiDeviceDriver):
                 kind="invoke",
                 function="144",
                 param="minutes",
-                verified=not rest,
             ),
         }
 

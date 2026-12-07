@@ -38,6 +38,12 @@ async def test_diagnostics_redacts_credentials():
             "token": "sensitive_session_token",
         }
     }
+    coordinator.polling_summary = lambda: {
+        "mode": "per-device (batch refused, latched)",
+        "supports_batch": True,
+        "batch_unsupported": True,
+        "polled_devices": 2,
+    }
 
     entry = MagicMock()
     entry.title = "13800000000"
@@ -88,6 +94,11 @@ async def test_diagnostics_redacts_credentials():
     assert "R822...0000" in diag["coordinator"]["data"]
     assert diag["coordinator"]["data"]["R822...0000"]["token"] == "**REDACTED**"
     assert diag["coordinator"]["data"]["R822...0000"]["fanLevel"] == 2
+
+    # The polling decision is exported so a "batch refused" fallback is visible
+    # in a user's diagnostics instead of being guessed from the logs.
+    assert diag["coordinator"]["polling"]["batch_unsupported"] is True
+    assert diag["coordinator"]["polling"]["mode"].startswith("per-device")
 
 
 @pytest.mark.asyncio

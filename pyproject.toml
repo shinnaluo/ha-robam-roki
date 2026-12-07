@@ -13,6 +13,39 @@ asyncio_default_fixture_loop_scope = "function"
 [tool.ruff]
 target-version = "py312"
 
+# Coverage is only meaningful for the pure-logic modules, because that is what
+# the offline suite can import: it stubs Home Assistant away, so the platform
+# modules (fan.py, sensor.py, ...) and the HTTP client would read as 0% no
+# matter how well they are tested.  Those are exercised by ``tests_ha`` against
+# a real Home Assistant instead.  The gate therefore covers the modules the
+# offline suite actually owns, where a regression shows up as a number.
+[tool.coverage.run]
+source = ["custom_components/robam_roki"]
+omit = [
+    "custom_components/robam_roki/__init__.py",
+    "custom_components/robam_roki/api.py",
+    "custom_components/robam_roki/binary_sensor.py",
+    "custom_components/robam_roki/button.py",
+    "custom_components/robam_roki/config_flow.py",
+    "custom_components/robam_roki/entity.py",
+    "custom_components/robam_roki/export.py",
+    "custom_components/robam_roki/fan.py",
+    "custom_components/robam_roki/flow_helpers.py",
+    "custom_components/robam_roki/light.py",
+    "custom_components/robam_roki/number.py",
+    "custom_components/robam_roki/repairs.py",
+    "custom_components/robam_roki/select.py",
+    "custom_components/robam_roki/sensor.py",
+    "custom_components/robam_roki/services.py",
+]
+
+[tool.coverage.report]
+# A couple of points below the current figure, so ordinary refactoring does not
+# fail the build while a real hole (a new branch nobody exercises) does.
+fail_under = 85
+show_missing = true
+skip_covered = true
+
 [tool.ruff.lint]
 # Home Assistant core uses the same families; keeping the list identical means
 # an integration file can be moved upstream without a lint rewrite.

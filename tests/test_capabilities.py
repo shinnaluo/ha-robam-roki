@@ -139,15 +139,19 @@ def test_mqtt_hood_exposes_all_four_capabilities():
     assert _hood(source=0).capabilities == HOOD_CAPABILITIES
 
 
-def test_rest_hood_still_declares_timing_until_p3():
-    # TODO(P3) in hood.py: the REST/IoT countdown is not implemented and the
-    # coordinator raises for it, so a REST hood should advertise no timing.
-    # P0 keeps the capability so the existing number entity is not dropped
-    # (zero behaviour change) and marks the command unverified instead.
+def test_rest_hood_hides_the_countdown_it_cannot_use():
+    # The IoT/REST countdown is not implemented (the coordinator raises), so a
+    # REST hood must not offer the entity in any configuration -- including
+    # "allow unverified controls", which used to surface a slider that could
+    # only fail.  The command stays in the table for the MQTT transport.
     driver = _hood(source=1)
-    assert driver.capabilities == HOOD_CAPABILITIES
-    assert driver.commands()["timing"].verified is False
+    assert driver.capabilities == HOOD_CAPABILITIES - {"timing"}
+    assert driver.available_capabilities(allow_unverified=True) == (
+        HOOD_CAPABILITIES - {"timing"}
+    )
+    assert "timing" in driver.commands()
     assert driver.commands()["power"].verified is True
+    assert driver.commands()["timing"].verified is True
 
 
 def test_hood_command_specs_describe_the_protocol():
