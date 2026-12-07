@@ -412,3 +412,114 @@ def test_coordinator_name_masks_the_account_phone():
     )
     assert instance.name == "robam_roki 138****0000"
     assert "13800000000" not in instance.name
+
+
+# -- polling scope -------------------------------------------------------
+
+
+class _PollClient:
+    """Records which devices the REST property endpoint is asked about."""
+
+    user_id = "1234567890"
+    # ``_persist_session`` compares these against the (empty) entry data.
+    access_token = None
+    token_type = None
+    expires_at = None
+    app_guid = None
+
+    def __init__(self, properties: dict[str, dict[str, Any]] | None = None) -> None:
+        self.properties = properties or {}
+        self.polls: list[str] = []
+
+    async def async_get_properties(self, guid: str) -> dict[str, Any]:
+        self.polls.append(guid)
+        return dict(self.properties.get(guid, {}))
+
+    async def async_get_online_state(self, guids: list[str]) -> dict[str, int]:
+        return dict.fromkeys(guids, 1)
+
+
+def _poll_coordinator(
+    devices: list[dict[str, Any]],
+    data: dict[str, dict[str, Any]],
+    *,
+    enable_sse: bool = True,
+) -> Any:
+    instance = _make_coordinator(devices)
+    instance.client = _PollClient({guid: dict(props) for guid, props in data.items()})
+    instance.data = {guid: dict(props) for guid, props in data.items()}
+    instance.enable_sse = enable_sse
+    return instance
+
+
+def test_a_pushed_hood_is_not_polled_over_rest():
+    # The REST endpoint only answers with the cloud's cache for MQTT hoods;
+    # asking on every interval overwrote each fresh frame with a stale one.
+    instance = _poll_coordinator(
+        [MQTT_DEVICE, REST_DEVICE],
+        {
+            MQTT_GUID: {"workStatus": 1, "level": 2},
+            REST_GUID: {"power": 1},
+        },
+    )
+    asyncio.run(instance._async_update_data())
+    assert MQTT_GUID not in instance.client.polls
+    assert REST_GUID in instance.client.polls
+
+
+def test_a_hood_that_never_reported_is_polled_once_to_seed_it():
+    # Before the first frame lands the entities would read "unavailable"; one
+    # poll gives them something to show -- but an empty answer must not blank
+    # the device either.
+    instance = _poll_coordinator([MQTT_DEVICE], {})
+    data = asyncio.run(instance._async_update_data())
+    assert instance.client.polls == [MQTT_GUID]
+    assert MQTT_GUID not in data
+
+
+def test_turning_push_off_falls_back_to_polling_every_device():
+    instance = _poll_coordinator(
+        [MQTT_DEVICE, REST_DEVICE],
+        {MQTT_GUID: {"workStatus": 1}, REST_DEVICE["guid"]: {"power": 1}},
+        enable_sse=False,
+    )
+    asyncio.run(instance._async_update_data())
+    assert set(instance.client.polls) == {MQTT_GUID, REST_GUID}
+
+
+def test_one_failed_poll_keeps_that_devices_previous_frame():
+    other = {
+        "guid": "R9700abcdef09999",
+        "name": "烤箱9700",
+        "dt": "R9700",
+        "deviceSource": 1,
+    }
+    instance = _poll_coordinator(
+        [REST_DEVICE, other],
+        {REST_GUID: {"power": 1}, other["guid"]: {"power": 0}},
+    )
+
+    async def boom(guid: str) -> dict[str, Any]:
+        if guid == other["guid"]:
+            raise coordinator_module.RokiApiError("cloud down")
+        return {"power": 1}
+
+    instance.client.async_get_properties = boom
+    data = asyncio.run(instance._async_update_data())
+    assert data[other["guid"]] == {"power": 0}
+    assert data[REST_GUID] == {"power": 1}
+
+
+def test_the_sse_flag_is_not_waiting_for_the_first_event():
+    instance = _make_coordinator([REST_DEVICE])
+    instance._sse_connected = False
+    instance._on_sse_open()
+    assert instance._sse_connected is True
+
+
+def test_a_slow_cloud_does_not_stack_online_refreshes():
+    instance = _make_coordinator([REST_DEVICE])
+    instance._online_task = None
+    instance._schedule_online_refresh()
+    instance._schedule_online_refresh()
+    assert instance.hass.foreground == 1

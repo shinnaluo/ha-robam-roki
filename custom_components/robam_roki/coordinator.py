@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import re
@@ -266,6 +267,7 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._mqtt: RokiMqttClient | None = None
         self._mqtt_connected = False
         self._refresh_task: asyncio.Task[None] | None = None
+        self._online_task: asyncio.Task[None] | None = None
         self._stopping = False
         # Wall clock (time.time) of the last inbound frame per device, used to
         # decide whether a hood has gone quiet.
@@ -359,35 +361,69 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     # -- polling ----------------------------------------------------------
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
+        known = dict(self.data or {})
+        targets = [guid for guid in self.device_ids if self._should_poll(guid, known)]
         results = await asyncio.gather(
-            *(self.client.async_get_properties(guid) for guid in self.device_ids),
+            *(self.client.async_get_properties(guid) for guid in targets),
             return_exceptions=True,
         )
 
-        data: dict[str, dict[str, Any]] = dict(self.data or {})
+        data: dict[str, dict[str, Any]] = known
         auth_errors = 0
         other_errors: list[Exception] = []
 
-        for guid, result in zip(self.device_ids, results, strict=True):
+        for guid, result in zip(targets, results, strict=True):
             if isinstance(result, RokiAuthError):
                 auth_errors += 1
             elif isinstance(result, Exception):
                 other_errors.append(result)
                 _LOGGER.debug("Property query for %s failed: %s", guid, result)
             else:
+                if not result and not self.is_rest_device(guid):
+                    # A seed poll that came back empty tells us nothing; leaving
+                    # the device unknown is better than blanking its entities.
+                    continue
                 data[guid] = result
                 if self.is_rest_device(guid):
                     # REST polls are authoritative for these devices.
                     self.observe_report(guid, result)
 
-        if self.device_ids and auth_errors == len(self.device_ids):
+        if targets and auth_errors == len(targets):
             raise ConfigEntryAuthFailed("ROKI session expired")
-        if self.device_ids and len(other_errors) == len(self.device_ids):
+        if targets and len(other_errors) == len(targets):
             raise UpdateFailed(f"Could not reach the ROKI cloud: {other_errors[0]}")
 
         self._persist_session()
-        self.hass.async_create_task(self._async_refresh_online_state())
+        self._schedule_online_refresh()
         return data
+
+    def _should_poll(self, guid: str, known: dict[str, dict[str, Any]]) -> bool:
+        """Whether the REST property endpoint is worth asking about ``guid``.
+
+        IoT/SSE devices are polled on every interval: the poll is the only
+        source of truth for them.  MQTT hoods push their state on the broker,
+        while the same endpoint only answers with the cloud's cache, so polling
+        them on a timer would overwrite every fresh frame with a stale one.
+        They are polled once to seed the entities before the first frame lands,
+        and continuously when push is switched off and the poll is all we have.
+        """
+        if self.is_rest_device(guid):
+            return True
+        return not self.enable_sse or not known.get(guid)
+
+    def _schedule_online_refresh(self) -> None:
+        """Refresh the cloud online codes in the background, one task at a time.
+
+        The query is not worth delaying an update for, but an unguarded task per
+        interval piles up whenever the cloud is slow (every request can take the
+        full 30 s timeout).
+        """
+        current = getattr(self, "_online_task", None)
+        if current is not None and not current.done():
+            return
+        self._online_task = self.hass.async_create_task(
+            self._async_refresh_online_state()
+        )
 
     async def _async_refresh_online_state(self) -> None:
         """Ask the cloud which REST/SSE devices are online.
@@ -404,6 +440,13 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         except RokiError as err:
             _LOGGER.debug("Online state query failed: %s", err)
             return
+        except Exception as err:  # noqa: BLE001 - never fail an untracked task
+            _LOGGER.debug("Online state query crashed: %s", err)
+            return
+        finally:
+            current = asyncio.current_task()
+            if current is not None and getattr(self, "_online_task", None) is current:
+                self._online_task = None
         for device_id, status in states.items():
             self._cloud_online[device_id] = status
 
@@ -1184,20 +1227,33 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._state("_level_reassert").clear()
         self._clear_learn_session()
         self._state("_learned_groups").clear()
-        for task in (self._sse_task, self._mqtt_task):
+        for task in (
+            getattr(self, "_sse_task", None),
+            getattr(self, "_mqtt_task", None),
+            getattr(self, "_refresh_task", None),
+            getattr(self, "_online_task", None),
+        ):
             if task is not None:
                 task.cancel()
-                try:
+                with contextlib.suppress(asyncio.CancelledError):
                     await task
-                except asyncio.CancelledError:
-                    pass
         self._sse_task = None
         self._mqtt_task = None
+        self._online_task = None
         if self._mqtt is not None:
             await self._mqtt.async_stop()
             self._mqtt = None
 
     # -- server sent events ----------------------------------------------
+
+    def _on_sse_open(self) -> None:
+        """The event stream is established: no event has to arrive for that.
+
+        Diagnostics and the connectivity sensor read this flag, so it must not
+        depend on an appliance actually pushing something -- a hood can sit idle
+        for hours.
+        """
+        self._sse_connected = True
 
     async def _sse_loop(self) -> None:
         rest_ids = [guid for guid in self.device_ids if self.is_rest_device(guid)]
@@ -1213,8 +1269,8 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     rest_ids,
                     connect_id=connect_id or self.entry.entry_id,
                     uid=self.client.user_id or "",
+                    on_open=self._on_sse_open,
                 ):
-                    self._sse_connected = True
                     backoff = 5
                     self._handle_sse_event(event)
                 # The server closed the stream normally; reconnect after a
@@ -1227,10 +1283,8 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             except RokiAuthError as err:
                 self._sse_connected = False
                 _LOGGER.debug("SSE auth error: %s", err)
-                try:
+                with contextlib.suppress(RokiError):
                     await self.client.async_force_relogin()
-                except RokiError:
-                    pass
                 await asyncio.sleep(30)
             except Exception as err:  # noqa: BLE001 - keep the stream alive
                 self._sse_connected = False
