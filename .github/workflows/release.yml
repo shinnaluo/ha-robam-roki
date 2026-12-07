@@ -15,9 +15,15 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      # The same script a maintainer runs locally, so the archive is identical
+      # whether or not this job was able to run.
       - name: Create release zip
-        run: |
-          zip -r robam_roki.zip custom_components/robam_roki
+        run: python tools/release_zip.py
 
       - name: Upload zip to release assets
         uses: softprops/action-gh-release@v3
