@@ -13,6 +13,7 @@ Protocol facts taken from ``com.legent.plat.io.device.mqtt.MqttBus``,
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -329,10 +330,8 @@ class RokiMqttClient:
                 self._connected.clear()
                 if self._ping_task is not None:
                     self._ping_task.cancel()
-                    try:
+                    with contextlib.suppress(asyncio.CancelledError):
                         await self._ping_task
-                    except asyncio.CancelledError:
-                        pass
                     self._ping_task = None
                 await self._async_close_writer()
             if self._closing:

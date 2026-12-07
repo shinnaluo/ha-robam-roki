@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from homeassistant.const import EntityCategory
 
 from .base import RokiDeviceDriver, SensorSpec
