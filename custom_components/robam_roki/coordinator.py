@@ -5,11 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import math
 import re
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -28,6 +25,14 @@ from .api import (
 )
 from .commands import UnverifiedCommandError
 from .commands import execute as execute_command
+from .countdown import (
+    ADOPTED,
+    CANCELLED,
+    RESCHEDULED,
+    SEND_OFF,
+    Countdown,
+    CountdownBook,
+)
 from .draft import strip_frame_envelope
 from .const import (
     CONF_ACCESS_TOKEN,
@@ -38,7 +43,6 @@ from .const import (
     CONF_TOKEN_TYPE,
     COUNTDOWN_COMMAND_GRACE_SECONDS,
     COUNTDOWN_EMPTY_GRACE_SECONDS,
-    COUNTDOWN_TOLERANCE_MINUTES,
     DEFAULT_ALLOW_UNVERIFIED_CONTROLS,
     DEFAULT_COUNTDOWN_AUTO_OFF,
     DEFAULT_SCAN_INTERVAL,
@@ -49,6 +53,7 @@ from .const import (
     LEARN_MAX_BODY_BYTES,
     LEARN_MAX_SECONDS,
     MAX_COUNTDOWN_MINUTES,
+    MQTT_POLL_SECONDS,
     OFFLINE_AFTER_POLLS,
 )
 from .mqtt import (
@@ -221,22 +226,6 @@ def _snapshot_diff(
     return observed
 
 
-@dataclass
-class _Countdown:
-    """Local truth for one device's countdown.
-
-    The device's own timer only beeps at the deadline, so the integration owns
-    the deadline, schedules the off command and treats reports as confirmation.
-    """
-
-    deadline: datetime
-    command_sent_at: float = 0.0
-    last_display: int | None = None
-    zero_reports: int = 0
-    off_sent: bool = False
-    handle: Callable[[], None] | None = None
-
-
 class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     """Poll the hood properties and merge SSE pushes."""
 
@@ -255,6 +244,10 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             _LOGGER,
             name=f"{DOMAIN} {mask_phone(entry.title)}",
             update_interval=timedelta(seconds=scan_interval),
+            # Home Assistant 2026.2 warns -- and in tests raises -- when a
+            # coordinator leans on the ContextVar instead of being handed the
+            # entry; the old form stops working in 2026.8.
+            config_entry=entry,
         )
         self.entry = entry
         self.client = client
@@ -277,7 +270,7 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._cloud_online: dict[str, int | None] = {}
         # Countdown state: a local deadline per device, plus the last positive
         # timing report used by the fallback path.
-        self._countdowns: dict[str, _Countdown] = {}
+        self._countdowns: dict[str, Countdown] = {}
         self._last_positive_timing: dict[str, int] = {}
         self._fallback_strikes: dict[str, int] = {}
         # First time each device reported an empty snapshot (available debounce).
@@ -337,7 +330,13 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     @property
     def _mqtt_poll_interval(self) -> float:
-        return max(5.0, float(self.update_interval.total_seconds() / 3))
+        """How often an MQTT hood is asked for its state.
+
+        Fixed rather than derived from the REST scan interval: for a legacy
+        device this poll *is* the update rate (the hood never pushes), so
+        relaxing the REST interval must not slow it down.
+        """
+        return max(5.0, MQTT_POLL_SECONDS)
 
     def online_details(self, device_id: str) -> dict[str, Any]:
         """Diagnostics explaining how :meth:`online_state` was decided."""
@@ -391,7 +390,21 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if targets and auth_errors == len(targets):
             raise ConfigEntryAuthFailed("ROKI session expired")
         if targets and len(other_errors) == len(targets):
-            raise UpdateFailed(f"Could not reach the ROKI cloud: {other_errors[0]}")
+            # Every poll failed.  Devices that report over MQTT are unaffected
+            # by a REST outage, and DataUpdateCoordinator failure is global:
+            # raising here would mark a hood that is pushing fine unavailable.
+            # Refresh only the polled devices instead, and keep the coordinator
+            # successful so the push-driven ones stay as they are.
+            if not self.mqtt_device_ids:
+                raise UpdateFailed(
+                    f"Could not reach the ROKI cloud: {other_errors[0]}"
+                )
+            _LOGGER.debug(
+                "All property polls failed (%s); serving pushed state only",
+                other_errors[0],
+            )
+            for guid in targets:
+                data.pop(guid, None)
 
         self._persist_session()
         self._schedule_online_refresh()
@@ -459,7 +472,11 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             updates[CONF_TOKEN_TYPE] = self.client.token_type
         if self.entry.data.get(CONF_TOKEN_EXPIRES_AT) != self.client.expires_at:
             updates[CONF_TOKEN_EXPIRES_AT] = self.client.expires_at
-        if self.client.app_guid and self.entry.data.get(CONF_APP_GUID) != self.client.app_guid:
+        if (
+            self.client.app_guid
+            and not getattr(self.client, "app_guid_is_local", False)
+            and self.entry.data.get(CONF_APP_GUID) != self.client.app_guid
+        ):
             updates[CONF_APP_GUID] = self.client.app_guid
         if updates:
             self.hass.config_entries.async_update_entry(
@@ -689,46 +706,52 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         )
 
     def countdown_active(self, device_id: str) -> bool:
-        return device_id in self._state("_countdowns")
+        return self._book().active(device_id)
 
     def countdown_deadline(self, device_id: str) -> datetime | None:
-        state = self._state("_countdowns").get(device_id)
-        return None if state is None else state.deadline
+        return self._book().deadline(device_id)
 
     def countdown_remaining(self, device_id: str) -> int | None:
         """Minutes left on the local deadline, never increasing mid-run."""
-        state = self._state("_countdowns").get(device_id)
-        if state is None:
-            return None
-        minutes = self._remaining_minutes(state)
-        if state.last_display is not None:
-            minutes = min(minutes, state.last_display)
-        state.last_display = minutes
-        return minutes
+        return self._book().remaining(device_id)
 
-    def _remaining_minutes(self, state: _Countdown) -> int:
-        seconds = (state.deadline - self._now()).total_seconds()
-        if seconds <= 0:
-            return 0
-        return max(1, math.ceil(seconds / 60.0))
+    def _book(self) -> CountdownBook:
+        """The countdown state machine, backed by the coordinator's stores.
+
+        Built lazily and passed the live dicts rather than owning them, so
+        diagnostics and the tests that read ``_state("_countdowns")`` keep
+        seeing the same objects the machine mutates.
+        """
+        book = self.__dict__.get("_countdown_book")
+        if book is None:
+            book = CountdownBook(
+                self._state("_countdowns"),
+                self._state("_last_positive_timing"),
+                self._state("_fallback_strikes"),
+                # Resolved per call, not captured: the clock is what tests
+                # patch to move the deadline, and a captured bound method would
+                # keep the real one.
+                now=lambda: self._now(),
+            )
+            self._countdown_book = book
+        return book
 
     def restore_countdown(self, device_id: str) -> None:
         """Rebuild the timer from the cached timing after a restart."""
-        if device_id in self._state("_countdowns"):
+        if self.countdown_active(device_id):
             return
         properties = (self.__dict__.get("data") or {}).get(device_id) or {}
-        reported = as_int(properties.get("timing"), 0)
-        if reported > 0:
-            self._arm_countdown(device_id, reported, sent=False)
+        if self._book().restore(device_id, properties) and (
+            self.countdown_auto_off_enabled()
+        ):
+            self._schedule_auto_off(device_id)
 
     def cancel_countdown(self, device_id: str) -> None:
+        """Forget the countdown and its timer (manual off, or set to 0)."""
         pending = self._state("_level_reassert").pop(device_id, None)
         if pending is not None:
             pending.cancel()
-        """Forget the countdown and its timer (manual off, or set to 0)."""
-        state = self._state("_countdowns").pop(device_id, None)
-        self._state("_last_positive_timing").pop(device_id, None)
-        self._state("_fallback_strikes").pop(device_id, None)
+        state = self._book().cancel(device_id)
         if state is not None and state.handle is not None:
             state.handle()
             state.handle = None
@@ -736,21 +759,9 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     def _arm_countdown(
         self, device_id: str, minutes: int, *, sent: bool = True
     ) -> None:
-        minutes = max(0, int(minutes))
         self._cancel_timer(device_id)
-        if minutes <= 0:
-            self._state("_countdowns").pop(device_id, None)
-            self._state("_last_positive_timing").pop(device_id, None)
-            self._state("_fallback_strikes").pop(device_id, None)
+        if not self._book().arm(device_id, minutes, sent=sent):
             return
-        state = _Countdown(
-            deadline=self._now() + timedelta(minutes=minutes),
-            command_sent_at=time.monotonic() if sent else 0.0,
-            last_display=minutes,
-        )
-        self._state("_countdowns")[device_id] = state
-        self._state("_last_positive_timing")[device_id] = minutes
-        self._state("_fallback_strikes").pop(device_id, None)
         if self.countdown_auto_off_enabled():
             self._schedule_auto_off(device_id)
 
@@ -788,7 +799,7 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         state = self._state("_countdowns").get(device_id)
         if state is None or state.off_sent:
             return
-        if self._remaining_minutes(state) > 0:
+        if self._book().remaining_of(state) > 0:
             self._schedule_auto_off(device_id)
             return
         state.off_sent = True
@@ -811,94 +822,30 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self, device_id: str, properties: dict[str, Any]
     ) -> None:
         """Use a device report only to confirm or refine the local deadline."""
-        if not isinstance(properties, dict):
-            return
-        reported: int | None = None
-        if "timing" in properties:
-            reported = as_int(properties.get("timing"), -1)
-        work_status: int | None = None
-        if "workStatus" in properties:
-            work_status = as_int(properties.get("workStatus"), -1)
-        state = self._state("_countdowns").get(device_id)
-        if state is None:
-            if reported is not None and reported > 0:
-                # Adopt a timer set on the app/panel (or rebuilt at startup).
-                self._arm_countdown(device_id, reported, sent=False)
-                return
-            self._fallback_report(device_id, reported, work_status)
-            return
-        if reported is None:
-            return
-        if (
-            state.command_sent_at
-            and time.monotonic() - state.command_sent_at
-            < COUNTDOWN_COMMAND_GRACE_SECONDS
-        ):
-            # A stale snapshot right after our command: ignore it.
-            return
-        remaining = self._remaining_minutes(state)
-        if reported == 0:
-            if remaining <= COUNTDOWN_TOLERANCE_MINUTES:
-                return
-            state.zero_reports += 1
-            if state.zero_reports >= 2:
-                # Two confirmations and more than a minute left: the device
-                # truth is that the countdown was cancelled on the panel.
-                self.cancel_countdown(device_id)
-            return
-        state.zero_reports = 0
-        if reported > remaining + COUNTDOWN_TOLERANCE_MINUTES:
-            # Stale snapshot: the display only goes down during one countdown.
-            return
-        if reported < remaining:
-            state.deadline = self._now() + timedelta(minutes=reported)
-            state.last_display = reported
-            self._cancel_timer(device_id)
-            if self.countdown_auto_off_enabled():
-                self._schedule_auto_off(device_id)
-
-    def _fallback_report(
-        self,
-        device_id: str,
-        reported: int | None,
-        work_status: int | None,
-    ) -> None:
-        """Last resort for timers we never owned (app/panel, HA restart)."""
-        last_positive = self._state("_last_positive_timing").get(device_id, 0)
-        if (
-            reported == 0
-            and work_status == 1
-            and last_positive > 0
-            and self.countdown_auto_off_enabled()
-        ):
-            strikes = self._state("_fallback_strikes").get(device_id, 0) + 1
-            self._state("_fallback_strikes")[device_id] = strikes
-            if strikes >= 2:
-                self._state("_fallback_strikes")[device_id] = 0
-                self._state("_last_positive_timing").pop(device_id, None)
-                self.hass.async_create_task(self._async_send_off(device_id))
-            return
-        self._state("_fallback_strikes").pop(device_id, None)
+        result = self._book().observe(
+            device_id,
+            properties,
+            auto_off=self.countdown_auto_off_enabled(),
+            grace_seconds=COUNTDOWN_COMMAND_GRACE_SECONDS,
+        )
+        if result in (ADOPTED, RESCHEDULED):
+            self._schedule_auto_off(device_id)
+        elif result == CANCELLED:
+            self.cancel_countdown(device_id)
+        elif result == SEND_OFF:
+            self.hass.async_create_task(self._async_send_off(device_id))
 
     def _coerce_short_frame_timing(
         self, device_id: str, properties: dict[str, Any]
     ) -> dict[str, Any]:
-        """Reinterpret a short-frame 2 as the countdown while one is running.
+        """Reinterpret a short-frame 2 as the countdown while one is running."""
+        return self._book().coerce_short_frame_timing(device_id, properties)
 
-        decode_fan_message mirrors FanMsgMar case 131 verbatim: on a short
-        frame the value 2 means the wifi signal, so a genuine 2-minute
-        countdown would disappear (the display jumps 3 -> 1).  The decoder
-        stays stateless exactly like the app; the correction belongs here,
-        where the device's previous timing is known.
-        """
-        if "timing" in properties or properties.get("wifi") != 2:
-            return properties
-        if not self._countdown_known_positive(device_id):
-            return properties
-        fixed = dict(properties)
-        fixed.pop("wifi", None)
-        fixed["timing"] = 2
-        return fixed
+    def _countdown_known_positive(self, device_id: str) -> bool:
+        properties = (self.__dict__.get("data") or {}).get(device_id) or {}
+        return self._book().known_positive(
+            device_id, as_int(properties.get("timing"), 0)
+        )
 
     def _countdown_known_positive(self, device_id: str) -> bool:
         state = self._state("_countdowns").get(device_id)

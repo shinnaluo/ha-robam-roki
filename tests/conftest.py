@@ -82,6 +82,7 @@ class SensorDeviceClass(StrEnum):
     CURRENT = "current"
     DURATION = "duration"
     ENERGY = "energy"
+    ENUM = "enum"
     HUMIDITY = "humidity"
     POWER = "power"
     SIGNAL_STRENGTH = "signal_strength"

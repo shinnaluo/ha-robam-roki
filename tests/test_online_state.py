@@ -236,11 +236,14 @@ def test_losing_our_own_socket_is_not_the_hood_going_offline():
     assert instance.online_state(MQTT_GUID) is None
 
 
-def test_mqtt_poll_interval_is_at_least_five_seconds():
+def test_mqtt_poll_interval_does_not_follow_the_rest_interval():
+    # For a legacy hood the poll is the only update path, so it stays at the
+    # app's background cadence however slowly the REST safety net runs.
     instance = _make_coordinator([MQTT_DEVICE], scan_interval=30)
-    assert instance._mqtt_poll_interval == 10.0
-    instance.update_interval = __import__("datetime").timedelta(seconds=6)
-    assert instance._mqtt_poll_interval == 5.0
+    assert instance._mqtt_poll_interval == const.MQTT_POLL_SECONDS
+    instance.update_interval = __import__("datetime").timedelta(seconds=600)
+    assert instance._mqtt_poll_interval == const.MQTT_POLL_SECONDS
+    assert instance._mqtt_poll_interval >= 5.0
 
 
 # -- REST/SSE devices ---------------------------------------------------
