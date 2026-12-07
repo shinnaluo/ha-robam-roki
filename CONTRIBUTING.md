@@ -55,6 +55,10 @@ python -m pip install pytest pytest-asyncio cryptography aiohttp yarl pyyaml
 # 跑测试：CI 用的是同一套
 python -m pytest tests/ -q --no-header
 
+# 想用真实 Home Assistant 校验实体与卸载流程（需要 Linux/macOS，下载依赖较多）
+python -m pip install pytest-homeassistant-custom-component
+python -m pytest tests_ha -q --no-header
+
 # 语法检查（可选，但有助发现导入期错误）
 python -m compileall -q custom_components tools tests
 ```
@@ -64,7 +68,7 @@ python -m compileall -q custom_components tools tests
 - 测试基线只升不降；新行为要带测试，修 bug 要先写出能复现的测试。
 - `ruff check custom_components tools tests` 不是门禁，但别新增告警。
 - 文件 IO、`read_text`、`scandir` 一律走 `hass.async_add_executor_job`，不要在事件循环里做。
-- 翻译三件套必须成对：`strings.json`（中文）与 `translations/zh-Hans.json` 内容完全一致，`translations/en.json` 键结构一致（有测试断言）。
+- 翻译三件套必须成对：`strings.json` 是英文源，`translations/en.json` 必须与它完全一致，`translations/zh-Hans.json` 键结构一致（有测试断言）。
 
 ### CI 会跑什么
 
@@ -75,7 +79,12 @@ python -m compileall -q custom_components tools tests
 3. **check_fixtures** —— 本次改动涉及内置 profile 时，必须有对应 fixture（`tests/fixtures/devices/`）；
 4. **pytest** —— Python 3.12 / 3.13 两个版本。
 
-发版另由 `.github/workflows/release.yml` 处理：GitHub 上发布 release 时，把 `custom_components/robam_roki` 打成 `robam_roki.zip` 上传为 release 资产。
+发版另由 `.github/workflows/release.yml` 处理：GitHub 上发布 release 时，运行 `tools/release_zip.py` 把 `custom_components/robam_roki` 打成 `robam_roki.zip` 上传为 release 资产。同一命令可以本地跑，产物逐字节一致（固定条目顺序与时间戳），CI 不跑或跑失败时用它在本地补资产：
+
+```bash
+python tools/release_zip.py            # 生成 robam_roki.zip
+python tools/release_zip.py --check    # 只看文件数 / 字节数 / sha256
+```
 
 本地把第 3、4 条跑一遍基本就不会挂：第 3 条是 `python tools/check_fixtures.py --base HEAD~1 --head HEAD`（需要 git 历史），第 4 条是 `python -m pytest tests/ -q --no-header`。hassfest 与 HACS 校验只在 CI 里跑。
 
