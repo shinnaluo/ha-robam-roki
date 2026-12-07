@@ -27,6 +27,10 @@ SENSITIVE_KEYS = frozenset(
         "bid",
         "token",
         "password",
+        # Config entries keep the md5 digest instead of the password since
+        # 0.7.0; an unsalted md5 of a common password is trivially reversed, so
+        # it is as sensitive as the plaintext it replaced.
+        "password_hash",
         "phone",
         "deviceToken",
         "appGuid",

@@ -262,8 +262,19 @@ def test_sensitive_key_names_cover_api_and_config_spellings() -> None:
         "user_id",
         "phone",
         "password",
+        # 0.7.0 stores the md5 digest under this key; diagnostics must not
+        # publish it, or the "no plaintext password" change means nothing.
+        "password_hash",
     ):
         assert key in redact.SENSITIVE_KEYS, key
+
+
+def test_a_stored_password_digest_is_redacted() -> None:
+    digest = "5ebe2294ecd0e0f08eab7690d2a6ee69"
+    cleaned = redact.redact_secrets({"password_hash": digest, "phone": "138"})
+    assert cleaned["password_hash"] == redact.REDACTED
+    assert cleaned["phone"] == redact.REDACTED
+    assert digest not in str(cleaned)
 
 
 # -- the module itself ---------------------------------------------------
