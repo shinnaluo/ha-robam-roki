@@ -102,7 +102,10 @@ jobs:
       - name: Install the test harness
         run: |
           python -m pip install --upgrade pip
-          pip install pytest-homeassistant-custom-component
+          # Pinned: the package chooses the Home Assistant version, so an
+          # unpinned install would change the HA under test on its own schedule.
+          # Bump the pin together with a local run of ``pytest tests_ha``.
+          pip install "pytest-homeassistant-custom-component==0.13.316"
 
       - name: Run the smoke tests
         run: |
