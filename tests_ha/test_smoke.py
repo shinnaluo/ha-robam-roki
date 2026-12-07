@@ -7,6 +7,8 @@ through the service call path, and a clean unload.
 
 from __future__ import annotations
 
+import pathlib
+import shutil
 import time
 
 import pytest
@@ -38,7 +40,7 @@ DEVICE = {
 PROPERTIES = {"workStatus": 1, "level": 2, "lightStatus": 0, "timing": 20}
 
 
-async def _setup(hass, monkeypatch, writes: list[dict]) -> MockConfigEntry:
+async def _setup(hass, monkeypatch, writes: list[dict], data=None) -> MockConfigEntry:
     async def fake_login(self) -> dict:
         self.access_token = "test-token"
         self.token_type = "bearer"
@@ -79,7 +81,9 @@ async def _setup(hass, monkeypatch, writes: list[dict]) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="tester",
-        data={
+        data=data
+        if data is not None
+        else {
             CONF_PHONE: "13800000000",
             CONF_PASSWORD_HASH: "5f4dcc3b5aa765d61d8327deb882cf99",
             CONF_APP_GUID: "RKDRD00000000AB",
@@ -140,3 +144,57 @@ async def test_a_fan_command_reaches_the_client(hass, monkeypatch) -> None:
 
     await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def test_a_plaintext_password_is_migrated_without_a_reauth(
+    hass, monkeypatch
+) -> None:
+    """0.6 entries stored the password; 0.7 must swap it in place."""
+
+    writes: list[dict] = []
+    entry = await _setup(
+        hass,
+        monkeypatch,
+        writes,
+        data={
+            CONF_PHONE: "13800000000",
+            "password": "secret",
+            CONF_APP_GUID: "RKDRD00000000AB",
+            CONF_DEVICES: [dict(DEVICE)],
+        },
+    )
+    assert entry.state is ConfigEntryState.LOADED
+    assert "password" not in entry.data, entry.data
+    # md5("secret"), i.e. what the token endpoint expects.
+    assert entry.data[CONF_PASSWORD_HASH] == "5ebe2294ecd0e0f08eab7690d2a6ee69"
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_removing_the_entry_deletes_only_the_drafts(
+    hass, monkeypatch
+) -> None:
+    from custom_components.robam_roki import async_remove_entry
+
+    root = pathlib.Path(hass.config.path("robam_roki"))
+    profiles = root / "profiles"
+    # The HA test harness points at a shared config dir; leave it as we found it.
+    (profiles / "exports").mkdir(parents=True, exist_ok=True)
+    draft = profiles / "draft-RYYJ-R8229.yaml"
+    draft.write_text("match: {dc: RYYJ}\n", encoding="utf-8")
+    handwritten = profiles / "kitchen.yaml"
+    handwritten.write_text("match: {dc: RYYJ, dt: R8229}\n", encoding="utf-8")
+    export = profiles / "exports" / "note.md"
+    export.write_text("kept\n", encoding="utf-8")
+
+    try:
+        await async_remove_entry(
+            hass, MockConfigEntry(domain=DOMAIN, title="tester")
+        )
+
+        assert not draft.exists(), "the generated draft should be gone"
+        assert handwritten.exists(), "a hand-written profile must survive"
+        assert export.exists(), "an export must survive"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)

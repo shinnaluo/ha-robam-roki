@@ -397,6 +397,8 @@ class _FakeConfigEntries:
         self.updates.append({"entry": entry, "options": options, "data": data})
         if options is not None:
             entry.options = dict(options)
+        if data is not None:
+            entry.data = dict(data)
 
     async def async_reload(self, entry_id: str) -> bool:
         self.reloaded.append(entry_id)
@@ -467,10 +469,14 @@ class _FakeCoordinator:
 
 class _FakeEntry:
     def __init__(
-        self, options: dict[str, Any] | None = None, coordinator: Any = None
+        self,
+        options: dict[str, Any] | None = None,
+        coordinator: Any = None,
+        data: dict[str, Any] | None = None,
     ) -> None:
         self.entry_id = "entry-1"
         self.options = dict(options or {})
+        self.data = dict(data or {})
         self.runtime_data = types.SimpleNamespace(coordinator=coordinator)
 
 
@@ -545,13 +551,14 @@ def _options_flow(
     *,
     options: dict[str, Any] | None = None,
     coordinator: Any = None,
+    data: dict[str, Any] | None = None,
 ) -> tuple[Any, _FakeHass, _FakeCoordinator]:
     hass = _FakeHass(base)
     hass.device_registry.add(HA_DEVICE_ID, {(DOMAIN, DEVICE["guid"])})
     coordinator = coordinator or _FakeCoordinator()
     flow = config_flow.RobamRokiOptionsFlow()
     flow.hass = hass
-    flow.config_entry = _FakeEntry(options, coordinator)
+    flow.config_entry = _FakeEntry(options, coordinator, data)
     return flow, hass, coordinator
 
 
@@ -589,6 +596,126 @@ def test_every_menu_entry_has_a_step(tmp_path: Path) -> None:
     flow, _, _ = _options_flow(tmp_path)
     for option in _run(flow.async_step_init())["menu_options"]:
         assert callable(getattr(flow, f"async_step_{option}", None)), option
+
+
+# -- rescan --------------------------------------------------------------
+
+
+class _CloudClient:
+    """Answers the device list and one property query per device."""
+
+    def __init__(self, devices: list[dict[str, Any]], fail: bool = False) -> None:
+        self._devices = devices
+        self.fail = fail
+        self.property_calls: list[str] = []
+
+    async def async_get_devices(self) -> list[dict[str, Any]]:
+        if self.fail:
+            # The class config_flow catches, not a second copy of api.py.
+            raise config_flow.RokiError("cloud is down")
+        return [dict(device) for device in self._devices]
+
+    async def async_get_properties(self, guid: str) -> dict[str, Any]:
+        self.property_calls.append(guid)
+        return {"workStatus": 0, "level": 0}
+
+
+class _CloudCoordinator(_FakeCoordinator):
+    def __init__(self, client: _CloudClient) -> None:
+        super().__init__()
+        self.client = client
+
+
+SECOND_DEVICE = {
+    "guid": "RYYJ0000000000CD",
+    "name": "Kitchen Hood 2",
+    "dt": "R8229",
+    "dc": "RYYJ",
+}
+
+
+def _rescan_flow(
+    base: Path, devices: list[dict[str, Any]], *, fail: bool = False
+) -> tuple[Any, _FakeHass, _CloudClient]:
+    client = _CloudClient(devices, fail=fail)
+    flow, hass, _ = _options_flow(
+        base,
+        coordinator=_CloudCoordinator(client),
+        data={config_flow.CONF_DEVICES: [dict(DEVICE)]},
+    )
+    return flow, hass, client
+
+
+def test_rescan_aborts_when_the_account_has_nothing_new(tmp_path: Path) -> None:
+    flow, hass, _ = _rescan_flow(tmp_path, [dict(DEVICE)])
+    result = _run(flow.async_step_rescan())
+    assert result["type"] == "abort"
+    assert result["reason"] == "rescan_no_new_devices"
+    assert hass.config_entries.updates == []
+    assert hass.config_entries.reloaded == []
+
+
+def test_rescan_offers_only_the_devices_that_are_new(tmp_path: Path) -> None:
+    flow, _, client = _rescan_flow(tmp_path, [dict(DEVICE), dict(SECOND_DEVICE)])
+    result = _run(flow.async_step_rescan())
+    assert result["type"] == "form"
+    assert result["step_id"] == "rescan"
+    placeholders = result["description_placeholders"]
+    assert placeholders["count"] == "1"
+    assert "Kitchen Hood 2" in placeholders["devices"]
+    assert DEVICE["name"] not in placeholders["devices"]
+    # Both devices were probed; the filter is about the result, not the call.
+    assert client.property_calls == [DEVICE["guid"], SECOND_DEVICE["guid"]]
+
+
+def test_confirming_the_rescan_merges_the_device_and_reloads(
+    tmp_path: Path,
+) -> None:
+    flow, hass, _ = _rescan_flow(tmp_path, [dict(DEVICE), dict(SECOND_DEVICE)])
+    _run(flow.async_step_rescan())
+    result = _run(
+        flow.async_step_rescan({config_flow.CONF_RESCAN_CONFIRM: True})
+    )
+    assert result["type"] == "abort"
+    assert result["reason"] == "rescan_done"
+    assert result["description_placeholders"]["count"] == "1"
+    devices = hass.config_entries.updates[0]["data"][config_flow.CONF_DEVICES]
+    assert [device["guid"] for device in devices] == [
+        DEVICE["guid"],
+        SECOND_DEVICE["guid"],
+    ]
+    assert hass.config_entries.reloaded == ["entry-1"]
+
+
+def test_declining_the_rescan_changes_nothing(tmp_path: Path) -> None:
+    flow, hass, _ = _rescan_flow(tmp_path, [dict(DEVICE), dict(SECOND_DEVICE)])
+    _run(flow.async_step_rescan())
+    result = _run(
+        flow.async_step_rescan({config_flow.CONF_RESCAN_CONFIRM: False})
+    )
+    assert result["reason"] == "rescan_cancelled"
+    assert hass.config_entries.updates == []
+    assert hass.config_entries.reloaded == []
+
+
+def test_rescan_never_drops_a_device_that_vanished_from_the_cloud(
+    tmp_path: Path,
+) -> None:
+    """A device missing from one answer must not take its entities with it."""
+
+    flow, hass, _ = _rescan_flow(tmp_path, [])
+    result = _run(flow.async_step_rescan())
+    assert result["reason"] == "rescan_no_new_devices"
+    assert hass.config_entries.updates == []
+
+
+def test_a_failing_cloud_aborts_instead_of_clearing_the_device_list(
+    tmp_path: Path,
+) -> None:
+    flow, hass, _ = _rescan_flow(tmp_path, [], fail=True)
+    result = _run(flow.async_step_rescan())
+    assert result["reason"] == "rescan_failed"
+    assert hass.config_entries.updates == []
 
 
 def test_the_menu_options_are_translated_in_all_three_files() -> None:
