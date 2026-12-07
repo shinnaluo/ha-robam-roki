@@ -1,5 +1,7 @@
 {
   "name": "ROBAM ROKI",
   "render_readme": true,
-  "homeassistant": "2024.11.0"
+  "homeassistant": "2024.11.0",
+  "zip_release": true,
+  "filename": "robam_roki.zip"
 }

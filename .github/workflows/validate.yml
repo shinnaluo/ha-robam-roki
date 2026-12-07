@@ -1,4 +1,4 @@
-name: Validate & Test
+﻿name: Validate & Test
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Hassfest validation
         uses: home-assistant/actions/hassfest@master
@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: HACS Action
         uses: hacs/action@main
@@ -37,10 +37,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -61,13 +61,13 @@ jobs:
         python-version: ["3.12", "3.13"]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           # check_fixtures.py diffs two revisions, so it needs the history.
           fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -83,3 +83,27 @@ jobs:
       - name: Run tests
         run: |
           pytest tests/
+
+  # The offline suite stubs Home Assistant, so it cannot see a coordinator built
+  # without config_entry, a platform that never forwards, or an entity that never
+  # reaches the state machine.  This job runs the integration against a real one.
+  real-home-assistant:
+    name: Real Home Assistant
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install the test harness
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest-homeassistant-custom-component
+
+      - name: Run the smoke tests
+        run: |
+          pytest tests_ha -q --no-header
