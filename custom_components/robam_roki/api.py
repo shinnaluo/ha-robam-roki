@@ -23,7 +23,7 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 
 from aiohttp import ClientError, ClientResponseError, ClientSession, ClientTimeout
@@ -64,6 +64,12 @@ APP_TYPE = "RKDRD"
 GRANT_TYPE = "roki"
 
 LOGIN_PASSWORD = "mobilePassword"
+
+#: How long we assume a freshly issued token is good for, whatever the server
+#: answered.  ``token_valid`` keeps a five minute margin, so a server that
+#: replies ``expires_in=120`` (or a local clock that runs ahead) would make the
+#: token look expired before the login sequence had even finished.
+_MIN_TOKEN_LIFETIME = 600
 
 
 class RokiError(Exception):
@@ -324,9 +330,10 @@ class RokiClient:
         form: Mapping[str, Any] | None = None,
         authenticated: bool = True,
         _retry: bool = True,
+        _ensure: bool = True,
     ) -> Any:
         method = method.upper()
-        if authenticated:
+        if authenticated and _ensure:
             await self.async_ensure_token()
 
         secret_hex = rsa_secret_hex()
@@ -405,6 +412,7 @@ class RokiClient:
                     form=form,
                     authenticated=authenticated,
                     _retry=False,
+                    _ensure=_ensure,
                 )
             raise
         except (TimeoutError, ClientError, ClientResponseError) as err:
@@ -493,20 +501,31 @@ class RokiClient:
         # `expires_in` is usually seconds; guard against millisecond values.
         if expires_in > 10_000_000:
             expires_in //= 1000
-        self.expires_at = time.time() + (expires_in or 3600)
+        self.expires_at = time.time() + max(expires_in, _MIN_TOKEN_LIFETIME)
 
+        # The calls below run while the caller may already hold ``_relogin_lock``
+        # (async_ensure_token logs in from inside it).  They must not try to take
+        # it again -- asyncio.Lock is not reentrant, and a server that answers a
+        # short ``expires_in`` would make ``token_valid`` false right here, which
+        # turned the second acquisition into a permanent hang.
         if not self.user_id:
             try:
-                await self.async_get_user()
+                await self.async_get_user(_ensure=False)
             except RokiError:
                 _LOGGER.debug("Could not fetch user profile after login", exc_info=True)
-        await self.async_bind_app_guid()
+        await self.async_bind_app_guid(_ensure=False)
 
         return dict(data)
 
-    async def async_get_user(self) -> dict[str, Any]:
-        """Fetch the logged in user (``getOauth`` + ``getUser2``)."""
-        payload = await self._request("GET", "/rest/ums/api/user/get/oauth")
+    async def async_get_user(self, *, _ensure: bool = True) -> dict[str, Any]:
+        """Fetch the logged in user (``getOauth`` + ``getUser2``).
+
+        ``_ensure=False`` is used from inside :meth:`async_login`, which may
+        already hold the re-login lock; it must not try to acquire it again.
+        """
+        payload = await self._request(
+            "GET", "/rest/ums/api/user/get/oauth", _ensure=_ensure
+        )
         data = self._check(payload)
         user = data.get("user") if isinstance(data.get("user"), Mapping) else data
         user_id = user.get("id") if isinstance(user, Mapping) else None
@@ -516,7 +535,10 @@ class RokiClient:
         self.user_id = str(user_id)
         try:
             detail = await self._request(
-                "POST", "/rest/ums/api/user/get", body={"userId": self.user_id}
+                "POST",
+                "/rest/ums/api/user/get",
+                body={"userId": self.user_id},
+                _ensure=_ensure,
             )
             detail_data = self._check(detail)
             if isinstance(detail_data.get("user"), Mapping):
@@ -554,7 +576,7 @@ class RokiClient:
             self.app_guid = "RKDRD" + uuid.uuid4().hex[:12]
         return self.app_guid
 
-    async def async_bind_app_guid(self) -> None:
+    async def async_bind_app_guid(self, *, _ensure: bool = True) -> None:
         """Associate this app instance with the account.
 
         The Android client posts ``{appGuid, userId}`` to
@@ -570,6 +592,7 @@ class RokiClient:
                 "POST",
                 "/rest/api/app/user/bind",
                 body={"appGuid": guid, "userId": self.user_id},
+                _ensure=_ensure,
             )
         except RokiError:
             _LOGGER.debug("bindAppGuidAndUser failed", exc_info=True)
@@ -711,8 +734,14 @@ class RokiClient:
         connect_id: str,
         uid: str,
         sock_read: int = 120,
+        on_open: Callable[[], None] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Yield property push payloads from the SSE endpoint."""
+        """Yield property push payloads from the SSE endpoint.
+
+        ``on_open`` runs once the stream has been established, before the first
+        event: a quiet appliance may not push anything for hours, so "connected"
+        cannot be inferred from receiving a payload.
+        """
         if not self.authorization:
             raise RokiAuthError("Not authenticated")
 
@@ -743,6 +772,8 @@ class RokiClient:
                 if response.status in (401, 403):
                     raise RokiAuthError(f"SSE HTTP {response.status}")
                 response.raise_for_status()
+                if on_open is not None:
+                    on_open()
 
                 buffer: list[str] = []
                 while True:
