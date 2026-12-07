@@ -60,7 +60,7 @@ FIXTURE = {
     "source": "auto",
     "match": {"dc": "RYYJ", "dt": "R8229"},
     "properties": {"workStatus": 1, "level": 2, "phone": "13800000000"},
-    "expect": {"work_status": "开机", "fault_code": None},
+    "expect": {"work_status": "on", "fault_code": None},
 }
 
 CONTROLS = {

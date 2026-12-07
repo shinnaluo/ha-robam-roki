@@ -2,338 +2,345 @@
   "config": {
     "step": {
       "user": {
-        "title": "登录老板账号",
-        "description": "使用老板/ROKI App 的手机号和密码登录。",
+        "title": "Sign in to ROBAM",
+        "description": "Use the phone number and password of your ROBAM / ROKI account.",
         "data": {
-          "phone": "手机号",
-          "password": "密码"
+          "phone": "Phone number",
+          "password": "Password"
         }
       },
       "devices": {
-        "title": "选择设备",
-        "description": "选择要接入 Home Assistant 的设备。",
+        "title": "Select devices",
+        "description": "Select the appliances to add to Home Assistant.",
         "data": {
-          "devices": "设备"
+          "devices": "Devices"
         }
       },
       "reauth_confirm": {
-        "title": "重新登录",
-        "description": "账号 {phone} 的登录已失效，请输入密码。",
+        "title": "Sign in again",
+        "description": "The session for {phone} expired. Enter the password again.",
         "data": {
-          "password": "密码"
+          "password": "Password"
         }
       }
     },
     "error": {
-      "invalid_auth": "手机号或密码错误",
-      "cannot_connect": "无法连接老板云，请稍后重试",
-      "no_devices_selected": "请至少选择一台设备",
-      "invalid_levels": "请输入用逗号分隔的正整数档位，例如 1,2,3,6",
-      "unknown": "未知错误"
+      "invalid_auth": "Invalid phone number or password",
+      "cannot_connect": "Cannot reach the ROBAM cloud, try again later",
+      "no_devices_selected": "Select at least one device",
+      "invalid_levels": "Enter positive levels separated by commas, for example 1,2,3,6",
+      "unknown": "Unexpected error"
     },
     "abort": {
-      "already_configured": "该账号已经配置",
-      "no_supported_devices": "账号下没有找到可接入的设备（设备需通电并已联网）",
-      "reauth_successful": "重新登录成功"
+      "already_configured": "This account is already configured",
+      "no_supported_devices": "No supported appliance was found on this account (it must be powered and online)",
+      "reauth_successful": "Signed in again"
     }
   },
   "entity": {
     "sensor": {
       "fault_code": {
-        "name": "故障代码"
+        "name": "Fault code"
       },
       "left_head_level": {
-        "name": "左炉头火力"
+        "name": "Left burner level"
       },
       "right_head_level": {
-        "name": "右炉头火力"
+        "name": "Right burner level"
       },
       "left_head_remaining_time": {
-        "name": "左炉头定时剩余"
+        "name": "Left burner timer remaining"
       },
       "right_head_remaining_time": {
-        "name": "右炉头定时剩余"
+        "name": "Right burner timer remaining"
       },
       "left_head_status": {
-        "name": "左炉头状态"
+        "name": "Left burner status"
       },
       "right_head_status": {
-        "name": "右炉头状态"
+        "name": "Right burner status"
       },
       "work_status": {
-        "name": "工作状态"
+        "name": "Work status",
+        "state": {
+          "off": "Off",
+          "on": "On",
+          "delayed_off": "Delayed off"
+        }
       },
       "remaining_time": {
-        "name": "剩余时间"
+        "name": "Remaining time"
       },
       "work_mode": {
-        "name": "工作模式"
+        "name": "Work mode"
       },
       "input_tds": {
-        "name": "进水 TDS"
+        "name": "Inflow TDS"
       },
       "output_tds": {
-        "name": "出水 TDS"
+        "name": "Outflow TDS"
       },
       "filter_life_1": {
-        "name": "1级滤芯寿命"
+        "name": "Filter 1 life"
       },
       "filter_life_2": {
-        "name": "2级滤芯寿命"
+        "name": "Filter 2 life"
       },
       "current_temperature": {
-        "name": "当前温度"
+        "name": "Current temperature"
       },
       "target_temperature": {
-        "name": "目标温度"
+        "name": "Target temperature"
       },
       "raw_state": {
-        "name": "设备属性状态"
+        "name": "Raw properties"
       },
       "top_temperature": {
-        "name": "上管温度"
+        "name": "Top heater temperature"
       },
       "bottom_temperature": {
-        "name": "下管温度"
+        "name": "Bottom heater temperature"
       },
       "stage": {
-        "name": "烹饪段"
+        "name": "Cooking stage"
       },
       "estimated_power": {
-        "name": "估算功率"
+        "name": "Estimated power"
       }
     },
     "binary_sensor": {
       "clean_required": {
-        "name": "需要清洁"
+        "name": "Cleaning required"
       },
       "online": {
-        "name": "在线"
+        "name": "Online"
       },
       "left_head_alarm": {
-        "name": "左炉头异常报警"
+        "name": "Left burner alarm"
       },
       "right_head_alarm": {
-        "name": "右炉头异常报警"
+        "name": "Right burner alarm"
       },
       "door": {
-        "name": "箱门"
+        "name": "Door"
       },
       "lack_salt": {
-        "name": "缺盐"
+        "name": "Lack of salt"
       },
       "lack_rinse": {
-        "name": "缺亮碟剂"
+        "name": "Lack of rinse aid"
       },
       "purifying": {
-        "name": "制水中"
+        "name": "Purifying"
       },
       "leak_alarm": {
-        "name": "漏水报警"
+        "name": "Water leak alarm"
       },
       "alarm": {
-        "name": "异常警报"
+        "name": "Alarm"
       },
       "light": {
-        "name": "炉灯"
+        "name": "Oven light"
       }
     },
     "fan": {
       "hood": {
-        "name": "排风"
+        "name": "Exhaust"
       }
     },
     "select": {
       "gear": {
-        "name": "档位"
-      }
-    },
-    "fan": {
-      "hood": {
-        "name": "排风"
-      }
-    },
-    "select": {
-      "gear": {
-        "name": "档位"
+        "name": "Gear"
       }
     },
     "number": {
       "countdown": {
-        "name": "倒计时"
+        "name": "Countdown"
       }
     },
     "light": {
       "light": {
-        "name": "灯光"
+        "name": "Light"
       }
     }
   },
   "services": {
     "draft_profile": {
-      "name": "生成 profile 草稿",
-      "description": "用已缓存的设备属性生成 profile 草稿与 fixture；若刚结束学习模式，会自动带上可测试的 controls。不会向设备发送任何命令，也不会请求云端。",
+      "name": "Draft a profile",
+      "description": "Create a profile draft and fixture from the cached device properties; a recent learning session adds ready-to-test controls. No command is sent to the appliance and no cloud request is made.",
       "fields": {
         "device_id": {
-          "name": "设备",
-          "description": "从设备注册表选择一个 ROBAM ROKI 设备（与 guid 二选一）。"
+          "name": "Device",
+          "description": "Pick a ROBAM ROKI device from the device registry (mutually exclusive with guid)."
         },
         "guid": {
-          "name": "设备 GUID",
-          "description": "直接指定设备 GUID（与 device_id 二选一，一般不需要）。"
+          "name": "Device GUID",
+          "description": "Target a device by GUID (mutually exclusive with device_id; rarely needed)."
         },
         "write_fixture": {
-          "name": "同时写入 fixture",
-          "description": "为回归测试保存同一份 fixture（默认开启）。"
+          "name": "Write a fixture",
+          "description": "Also save a regression fixture for the draft (default on)."
         }
       }
     },
     "learn_start": {
-      "name": "开始学习新设备控制",
-      "description": "被动记录官方 App 发往该设备的命令，最多 10 分钟。学习期间不会向设备发送任何命令。",
+      "name": "Start learning a device",
+      "description": "Passively record the commands the official App sends to this device for up to ten minutes. No command is sent to the appliance.",
       "fields": {
         "device_id": {
-          "name": "设备",
-          "description": "要学习的设备（与 guid 二选一）。"
+          "name": "Device",
+          "description": "Device to learn (mutually exclusive with guid)."
         },
         "guid": {
-          "name": "设备 GUID",
-          "description": "直接指定设备 GUID（与 device_id 二选一）。"
+          "name": "Device GUID",
+          "description": "Target a device by GUID (mutually exclusive with device_id)."
         },
         "duration": {
-          "name": "学习时长（秒）",
-          "description": "默认 300，上限 600。"
+          "name": "Duration (seconds)",
+          "description": "Default 300, at most 600."
         }
       }
     },
     "learn_stop": {
-      "name": "结束学习",
-      "description": "结束当前学习会话，并返回记录到的动作列表与观察到的属性变化。",
+      "name": "Stop learning",
+      "description": "Finish the current learning session and return the recorded actions and observed property changes.",
       "fields": {
         "device_id": {
-          "name": "设备（可选）",
-          "description": "校验会话是否属于该设备。"
+          "name": "Device (optional)",
+          "description": "Check that the session belongs to this device."
         }
       }
     },
     "export_profile": {
-      "name": "导出 profile（.md）",
-      "description": "把当前生效的用户 profile 与 fixture 合成一份 Markdown（五个小节、两个标记块），方便贴到 GitHub issue 或 PR。只输出 .md，不会写 yaml/json，也不会向设备发送任何命令。",
+      "name": "Export profile (.md)",
+      "description": "Combine the active user profile and its fixture into one Markdown file (five sections, two marker blocks) that can be pasted into a GitHub issue or a PR. Only the .md is written: no yaml/json, and no command is sent to the appliance.",
       "fields": {
         "device_id": {
-          "name": "设备",
-          "description": "从设备注册表选择一个 ROBAM ROKI 设备（与 guid 二选一）。"
+          "name": "Device",
+          "description": "Pick a ROBAM ROKI device from the device registry (or give guid instead)."
         },
         "guid": {
-          "name": "设备 GUID",
-          "description": "直接指定设备 GUID（与 device_id 二选一，一般不需要）。"
+          "name": "Device GUID",
+          "description": "Give the device GUID directly (alternative to device_id, rarely needed)."
         }
       }
     }
   },
   "issues": {
     "profile_parse_failed": {
-      "title": "profile 无法解析",
-      "description": "文件 {path} 无法加载：{error}\n\n修复该文件后，此提示会自动消失。"
+      "title": "Profile cannot be parsed",
+      "description": "The file {path} could not be loaded: {error}\n\nThis issue disappears automatically once the file is fixed."
     },
     "profile_conflict": {
-      "title": "profile 匹配冲突",
-      "description": "设备 {device}（dc={dc}）同时被多个 profile 等权匹配：{profiles}。\n\n请让其中一个 match 更具体（例如补上 dt），或删除多余的文件。"
+      "title": "Profile match conflict",
+      "description": "The device {device} (dc={dc}) is matched equally well by several profiles: {profiles}.\n\nMake one match more specific (for example add dt) or remove the extra files."
     },
     "unverified_controls_enabled": {
-      "title": "已允许未验证的控制",
-      "description": "选项「允许未验证的控制」已开启：来自学习模式或手写的未验证命令会以实体形式出现，可能在真机上产生非预期动作。\n\n请逐个对照官方 App 验证；验证完成后把 profile 里的 verified 改为 true，并关闭此选项。"
+      "title": "Unverified controls are allowed",
+      "description": "The allow-unverified-controls option is on: unverified commands from learning mode or a hand-written profile become real entities and may act unexpectedly on the appliance.\n\nCheck each one against the official App, then set verified to true in the profile and turn this option off."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "ROKI 选项",
+        "title": "ROKI options",
         "menu_options": {
-          "general": "常规设置",
-          "learn": "1. 学习新设备控制",
-          "draft": "2. 生成草稿",
-          "export": "3. 导出贡献包",
-          "cleanup": "4. 清理草稿"
+          "general": "General settings",
+          "rescan": "Rescan for new devices",
+          "learn": "1. Learn a new device control",
+          "draft": "2. Generate a draft",
+          "export": "3. Export a contribution package",
+          "cleanup": "4. Clean up drafts"
         }
       },
       "general": {
-        "title": "常规设置",
+        "title": "General settings",
         "data": {
-          "levels": "档位列表（逗号分隔）",
-          "max_level": "未知型号的档位数量（2-6）",
-          "scan_interval": "轮询间隔（秒）",
-          "enable_sse": "启用实时推送（SSE/MQTT）",
-          "countdown_auto_off": "倒计时结束后自动关机（设备本身只会蜂鸣提醒）",
-          "allow_unverified_controls": "允许未验证的控制（实验性）"
+          "levels": "Fan levels (comma separated)",
+          "max_level": "Level count for unknown models (2-6)",
+          "scan_interval": "Polling interval (seconds)",
+          "enable_sse": "Enable real-time push (SSE/MQTT)",
+          "countdown_auto_off": "Turn the hood off when the countdown ends (the appliance itself only beeps)",
+          "allow_unverified_controls": "Allow unverified controls (experimental)"
         }
       },
       "learn": {
-        "title": "1. 学习新设备控制",
-        "description": "当前学习会话：{status}\n\n先选设备与时长、动作选「开始」，然后用官方 App 操作要接入的功能。学习时长最长 600 秒，到时间会自动结束，不需要手动停止；想提前结束就回到这里选「结束」。\n\n结束这一步不会写文件，请回菜单选「2. 生成草稿」。学习期间不会向设备发送任何命令。",
+        "title": "1. Learn a new device control",
+        "description": "Current learning session: {status}\n\nPick a device and duration, choose Start, then operate the feature in the official App. A session lasts at most 600 seconds and ends by itself — stopping it here is optional.\n\nStopping writes no files: go back to the menu and choose \"2. Generate a draft\". No command is ever sent to the device while learning.",
         "data": {
-          "device_id": "设备",
-          "duration": "学习时长（秒，最长 600）",
-          "action": "动作（开始 / 结束）"
+          "device_id": "Device",
+          "duration": "Duration in seconds (max 600)",
+          "action": "Action (start / stop)"
         }
       },
       "draft": {
-        "title": "2. 生成草稿",
-        "description": "{learned}\n\n选设备后会生成 draft 开头的 profile 草稿（同名文件自动加 -2/-3，绝不覆盖旧文件），并在下一步确认怎么生效。",
+        "title": "2. Generate a draft",
+        "description": "{learned}\n\nPicking a device generates a draft- profile (an existing file is never overwritten: the new one gets -2/-3), then asks how to apply it.",
         "data": {
-          "device_id": "设备"
+          "device_id": "Device"
         }
       },
       "draft_confirm": {
-        "title": "草稿已生成，确认下一步",
-        "description": "已写入：{file}\n{note}\n\n{controls}\n\n「允许未验证的控制」未开启：学到的按钮不会出现。勾选下面的选项可以现在开启并重载；这会影响其它设备的未验证控制。",
+        "title": "Draft written, confirm the next step",
+        "description": "Written: {file}\n{note}\n\n{controls}\n\n\"Allow unverified controls\" is off: the learned buttons will not appear. Tick the option below to enable it and reload now; it also affects unverified controls of other devices.",
         "data": {
-          "enable_unverified_controls": "开启「允许未验证的控制」并立即重载（会影响其它设备）",
-          "reload_now": "现在重载集成让草稿生效"
+          "enable_unverified_controls": "Enable \"allow unverified controls\" and reload now (affects other devices)",
+          "reload_now": "Reload Home Assistant integrations now so the draft takes effect"
         }
       },
       "draft_confirm_enabled": {
-        "title": "草稿已生成，确认下一步",
-        "description": "已写入：{file}\n{note}\n\n{controls}\n\n「允许未验证的控制」已开启：重载后学到的按钮即可使用。",
+        "title": "Draft written, confirm the next step",
+        "description": "Written: {file}\n{note}\n\n{controls}\n\n\"Allow unverified controls\" is already on: the learned buttons work after a reload.",
         "data": {
-          "reload_now": "现在重载集成让草稿生效"
+          "reload_now": "Reload Home Assistant integrations now so the draft takes effect"
         }
       },
       "export": {
-        "title": "3. 导出贡献包",
-        "description": "选设备后，把当前生效的用户 profile 与 fixture 合成一份 Markdown（只输出 .md，不写 yaml/json），持久通知里会给出文件路径。",
+        "title": "3. Export a contribution package",
+        "description": "Picking a device merges the active user profile and its fixture into one Markdown file (no yaml/json is written); the persistent notification gives the path.",
         "data": {
-          "device_id": "设备"
+          "device_id": "Device"
         }
       },
       "cleanup": {
-        "title": "4. 清理草稿",
-        "description": "生成的草稿文件：{drafts}\n\n一次学习还会留下 fixture 与导出包：\n- fixture（fixtures 目录）：{fixtures}\n- 导出包（exports 目录）：{exports}\n\n勾选要删除的项目，不勾的保持原样；手写的 profile 永远不会被删除。",
+        "title": "4. Clean up drafts",
+        "description": "Generated draft files: {drafts}\n\nA learning session also leaves a fixture and an export bundle:\n- fixtures directory: {fixtures}\n- exports directory: {exports}\n\nTick what should be deleted; anything left unticked stays. Hand-written profiles are never touched.",
         "data": {
-          "remove_drafts": "删除草稿（draft-*.yaml）",
-          "remove_fixtures": "删除 fixture（fixtures/*.json）",
-          "remove_exports": "删除导出包（exports/*.md）"
+          "remove_drafts": "Delete drafts (draft-*.yaml)",
+          "remove_fixtures": "Delete fixtures (fixtures/*.json)",
+          "remove_exports": "Delete export bundles (exports/*.md)"
+        }
+      },
+      "rescan": {
+        "title": "Rescan for new devices",
+        "description": "Found {count} device(s) this account did not have yet:\n{devices}\n\nAdding them reloads the integration; existing entities keep their ids.",
+        "data": {
+          "add_devices": "Add these devices"
         }
       }
     },
     "error": {
-      "invalid_levels": "请输入用逗号分隔的正整数档位，例如 1,2,3,6",
-      "device_required": "请选择设备"
+      "invalid_levels": "Enter positive levels separated by commas, for example 1,2,3,6",
+      "device_required": "Select a device"
     },
     "abort": {
-      "learn_started": "已开始学习：现在用官方 App 操作要接入的功能。最长 600 秒后自动结束，也可以回到这里手动提前结束。",
-      "learn_stopped": "已结束学习，共记录 {count} 个动作。请回到菜单选择「2. 生成草稿」。",
-      "learn_failed": "学习操作失败：可能已有其它学习会话在进行，详见 Home Assistant 日志。",
-      "draft_failed": "生成草稿失败：请确认集成已加载、该设备有缓存属性，详见 Home Assistant 日志。",
-      "draft_enabled": "已开启「允许未验证的控制」并重载集成，草稿 {file} 已生效。",
-      "draft_reloaded": "草稿 {file} 已生效（集成已重载）。",
-      "draft_written": "草稿 {file} 已写入：请手动重载集成后查看实体。",
-      "export_done": "导出完成：文件路径见持久通知。把这份 .md 贴到 /issues/new?template=device_support.yml 或直接提 PR。",
-      "export_no_profile": "该设备还没有用户 profile：先用「2. 生成草稿」。",
-      "export_builtin": "该设备已由内置 profile 支持：请直接提 issue 说明问题，不需要导出 profile。",
-      "export_failed": "导出失败，详见 Home Assistant 日志。",
-      "drafts_removed": "已删除：草稿 {drafts} 个、fixture {fixtures} 个、导出包 {exports} 个。相关按钮实体如果变为不可用，可在「设置 → 实体」里手动删除。",
-      "drafts_kept": "未勾选任何项目，没有删除任何文件。"
+      "learn_started": "Learning started: operate the feature in the official App now. A session ends by itself after at most 600 seconds, or stop it here early.",
+      "learn_stopped": "Learning finished with {count} action(s). Go back to the menu and choose \"2. Generate a draft\".",
+      "learn_failed": "The learning action failed: another session may be running; see the Home Assistant log.",
+      "draft_failed": "Could not generate the draft: check that the integration is loaded and the device has cached properties; see the Home Assistant log.",
+      "draft_enabled": "\"Allow unverified controls\" was enabled and the integration reloaded: the draft {file} is active.",
+      "draft_reloaded": "The draft {file} is active (integration reloaded).",
+      "draft_written": "The draft {file} was written: reload the integration manually to see the entities.",
+      "export_done": "Export finished: the path is in the persistent notification. Paste that .md into /issues/new?template=device_support.yml or open a PR.",
+      "export_no_profile": "This device has no user profile yet: use \"2. Generate a draft\" first.",
+      "export_builtin": "This device is already covered by a built-in profile: open an issue describing the problem instead of exporting.",
+      "export_failed": "Export failed; see the Home Assistant log.",
+      "drafts_removed": "Removed {drafts} draft(s), {fixtures} fixture(s) and {exports} export bundle(s). If any button entity became unavailable, delete it from Settings → Entities.",
+      "drafts_kept": "Nothing was ticked, so nothing was deleted.",
+      "rescan_no_new_devices": "No new device was found on this account.",
+      "rescan_cancelled": "No device was added.",
+      "rescan_done": "Added {count} device(s); the integration reloaded.",
+      "rescan_failed": "Could not reach the ROKI cloud, try again later."
     }
   }
 }

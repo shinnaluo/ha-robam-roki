@@ -111,7 +111,7 @@ def test_config_init_writes_a_profile_and_a_fixture(
     fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
     assert fixture["schema"] == "roki-fixture/1"
     assert fixture["source"] == "auto"
-    assert fixture["expect"]["work_status"] in {"开机", "延时关机", "关机"}
+    assert fixture["expect"]["work_status"] in {"on", "delayed_off", "off"}
     # Privacy: the phone-like value never reaches the fixture.
     assert fixture["properties"]["phone"] == "**REDACTED**"
     assert "13800000000" not in profile_path.read_text(encoding="utf-8")

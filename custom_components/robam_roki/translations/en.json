@@ -61,7 +61,12 @@
         "name": "Right burner status"
       },
       "work_status": {
-        "name": "Work status"
+        "name": "Work status",
+        "state": {
+          "off": "Off",
+          "on": "On",
+          "delayed_off": "Delayed off"
+        }
       },
       "remaining_time": {
         "name": "Remaining time"
@@ -136,16 +141,6 @@
       },
       "light": {
         "name": "Oven light"
-      }
-    },
-    "fan": {
-      "hood": {
-        "name": "Exhaust"
-      }
-    },
-    "select": {
-      "gear": {
-        "name": "Gear"
       }
     },
     "fan": {
@@ -251,6 +246,7 @@
         "title": "ROKI options",
         "menu_options": {
           "general": "General settings",
+          "rescan": "Rescan for new devices",
           "learn": "1. Learn a new device control",
           "draft": "2. Generate a draft",
           "export": "3. Export a contribution package",
@@ -314,6 +310,13 @@
           "remove_fixtures": "Delete fixtures (fixtures/*.json)",
           "remove_exports": "Delete export bundles (exports/*.md)"
         }
+      },
+      "rescan": {
+        "title": "Rescan for new devices",
+        "description": "Found {count} device(s) this account did not have yet:\n{devices}\n\nAdding them reloads the integration; existing entities keep their ids.",
+        "data": {
+          "add_devices": "Add these devices"
+        }
       }
     },
     "error": {
@@ -333,7 +336,11 @@
       "export_builtin": "This device is already covered by a built-in profile: open an issue describing the problem instead of exporting.",
       "export_failed": "Export failed; see the Home Assistant log.",
       "drafts_removed": "Removed {drafts} draft(s), {fixtures} fixture(s) and {exports} export bundle(s). If any button entity became unavailable, delete it from Settings → Entities.",
-      "drafts_kept": "Nothing was ticked, so nothing was deleted."
+      "drafts_kept": "Nothing was ticked, so nothing was deleted.",
+      "rescan_no_new_devices": "No new device was found on this account.",
+      "rescan_cancelled": "No device was added.",
+      "rescan_done": "Added {count} device(s); the integration reloaded.",
+      "rescan_failed": "Could not reach the ROKI cloud, try again later."
     }
   }
 }

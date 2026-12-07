@@ -13,7 +13,7 @@
     "timing": 15
   },
   "expect": {
-    "work_status": "延时关机",
+    "work_status": "delayed_off",
     "fault_code": null,
     "clean_required": false
   }

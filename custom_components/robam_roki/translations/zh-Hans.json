@@ -61,7 +61,12 @@
         "name": "右炉头状态"
       },
       "work_status": {
-        "name": "工作状态"
+        "name": "工作状态",
+        "state": {
+          "off": "关机",
+          "on": "开机",
+          "delayed_off": "延时关机"
+        }
       },
       "remaining_time": {
         "name": "剩余时间"
@@ -136,16 +141,6 @@
       },
       "light": {
         "name": "炉灯"
-      }
-    },
-    "fan": {
-      "hood": {
-        "name": "排风"
-      }
-    },
-    "select": {
-      "gear": {
-        "name": "档位"
       }
     },
     "fan": {
@@ -251,6 +246,7 @@
         "title": "ROKI 选项",
         "menu_options": {
           "general": "常规设置",
+          "rescan": "重新扫描设备",
           "learn": "1. 学习新设备控制",
           "draft": "2. 生成草稿",
           "export": "3. 导出贡献包",
@@ -314,6 +310,13 @@
           "remove_fixtures": "删除 fixture（fixtures/*.json）",
           "remove_exports": "删除导出包（exports/*.md）"
         }
+      },
+      "rescan": {
+        "title": "重新扫描设备",
+        "description": "在账号里发现 {count} 台尚未接入的设备：\n{devices}\n\n添加后会重载集成，已有实体的 ID 保持不变。",
+        "data": {
+          "add_devices": "添加这些设备"
+        }
       }
     },
     "error": {
@@ -333,7 +336,11 @@
       "export_builtin": "该设备已由内置 profile 支持：请直接提 issue 说明问题，不需要导出 profile。",
       "export_failed": "导出失败，详见 Home Assistant 日志。",
       "drafts_removed": "已删除：草稿 {drafts} 个、fixture {fixtures} 个、导出包 {exports} 个。相关按钮实体如果变为不可用，可在「设置 → 实体」里手动删除。",
-      "drafts_kept": "未勾选任何项目，没有删除任何文件。"
+      "drafts_kept": "未勾选任何项目，没有删除任何文件。",
+      "rescan_no_new_devices": "账号下没有发现新设备。",
+      "rescan_cancelled": "没有添加任何设备。",
+      "rescan_done": "已添加 {count} 台设备，集成已重载。",
+      "rescan_failed": "无法连接 ROKI 云端，请稍后再试。"
     }
   }
 }

@@ -577,6 +577,7 @@ def test_the_options_flow_opens_on_a_menu(tmp_path: Path) -> None:
     assert result["step_id"] == "init"
     assert result["menu_options"] == [
         "general",
+        "rescan",
         "learn",
         "draft",
         "export",
@@ -598,11 +599,12 @@ def test_the_menu_options_are_translated_in_all_three_files() -> None:
     chinese = json.loads(
         (COMPONENT / "translations" / "zh-Hans.json").read_text(encoding="utf-8")
     )
-    assert strings == chinese
+    assert strings == english
     options = strings["options"]
     assert set(options["step"]) == {
         "init",
         "general",
+        "rescan",
         "learn",
         "draft",
         "draft_confirm",
@@ -611,7 +613,7 @@ def test_the_menu_options_are_translated_in_all_three_files() -> None:
         "cleanup",
     }
     labels = options["step"]["init"]["menu_options"]
-    assert list(labels) == ["general", "learn", "draft", "export", "cleanup"]
+    assert list(labels) == ["general", "rescan", "learn", "draft", "export", "cleanup"]
     # The four self-service entries carry a fixed number in their label.
     assert labels["learn"].startswith("1.")
     assert labels["draft"].startswith("2.")
@@ -638,12 +640,13 @@ def test_the_menu_options_are_translated_in_all_three_files() -> None:
     assert set(options["step"]) == set(english["options"]["step"])
     assert list(english["options"]["step"]["init"]["menu_options"]) == [
         "general",
+        "rescan",
         "learn",
         "draft",
         "export",
         "cleanup",
     ]
-    for step in ("learn", "draft", "export", "cleanup"):
+    for step in ("rescan", "learn", "draft", "export", "cleanup"):
         assert set(options["step"][step]["data"]) == set(
             english["options"]["step"][step]["data"]
         )

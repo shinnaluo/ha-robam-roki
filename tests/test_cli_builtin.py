@@ -171,7 +171,7 @@ def test_a_category_served_by_a_builtin_profile_gets_no_extends(
 
 def test_the_hood_fixture_carries_the_real_expectations(tmp_path: Path) -> None:
     _, fixture = _cli_draft(tmp_path, HOOD, HOOD_PROPERTIES)
-    assert fixture["expect"]["work_status"] in {"开机", "延时关机", "关机"}
+    assert fixture["expect"]["work_status"] in {"on", "delayed_off", "off"}
     assert "fault_code" in fixture["expect"]
     assert "clean_required" in fixture["expect"]
     # Privacy: the phone-like value is still redacted by the drafter.

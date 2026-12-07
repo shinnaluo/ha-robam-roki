@@ -40,7 +40,7 @@ FIXTURE = {
     "source": "auto",
     "match": {"dc": "RYYJ", "dt": "R8229"},
     "properties": {"workStatus": 1},
-    "expect": {"work_status": "开机"},
+    "expect": {"work_status": "on"},
 }
 
 

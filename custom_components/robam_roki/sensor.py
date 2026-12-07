@@ -60,6 +60,8 @@ class RokiDriverSensor(RokiEntity, SensorEntity):
             self._attr_state_class = spec.state_class
         if spec.unit_of_measurement:
             self._attr_native_unit_of_measurement = spec.unit_of_measurement
+        if spec.options:
+            self._attr_options = list(spec.options)
         if spec.entity_category:
             self._attr_entity_category = spec.entity_category
 

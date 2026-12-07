@@ -60,7 +60,7 @@ FIXTURE = {
         "appGuid": "SOME-APP-GUID",
         "accessToken": "SOME-TOKEN",
     },
-    "expect": {"work_status": "开机"},
+    "expect": {"work_status": "on"},
 }
 
 LEARNED = [

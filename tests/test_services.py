@@ -438,7 +438,7 @@ def test_guid_writes_profile_and_fixture(tmp_path: Path) -> None:
     assert fixture["schema"] == "roki-fixture/1"
     assert fixture["source"] == "auto"
     # The driver computed the expected entity values; credentials are redacted.
-    assert fixture["expect"]["work_status"] == "开机"
+    assert fixture["expect"]["work_status"] == "on"
     assert "fault_code" in fixture["expect"]
     assert fixture["properties"]["phone"] == "**REDACTED**"
 
@@ -738,7 +738,7 @@ def test_export_reuses_an_existing_fixture(tmp_path: Path) -> None:
         "source": "auto",
         "match": {"dc": "RYYJ", "dt": "R8229"},
         "properties": {"workStatus": 1},
-        "expect": {"work_status": "开机"},
+        "expect": {"work_status": "on"},
     }
     fixture_path = _fixture_path(tmp_path)
     fixture_path.parent.mkdir(parents=True)
@@ -819,8 +819,10 @@ def test_packaging_is_in_sync() -> None:
     chinese = json.loads(
         (COMPONENT / "translations" / "zh-Hans.json").read_text(encoding="utf-8")
     )
-    assert strings == chinese
-    assert _key_shape(strings) == _key_shape(english)
+    # strings.json is the English source Home Assistant expects; the runtime reads
+    # translations/*.json, so the Chinese file must keep the same shape.
+    assert strings == english
+    assert _key_shape(strings) == _key_shape(chinese)
 
     service = strings["services"]["draft_profile"]
     assert sorted(service) == ["description", "fields", "name"]
@@ -842,7 +844,11 @@ def test_packaging_is_in_sync() -> None:
     manifest = json.loads(
         (COMPONENT / "manifest.json").read_text(encoding="utf-8")
     )
-    assert manifest["version"] == "0.5.0"
+    # A hard-coded version here rots the moment someone bumps the manifest (and
+# did: 0.6.0 shipped with this line still saying 0.5.0).  The tag has to match
+# the manifest, which no test can see; what is checkable is the shape HACS and
+# the version sensor expect.
+    assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"]), manifest["version"]
     # hassfest requires 1-3 category keys; custom integrations get a warning
     # when they are missing, so keep them in the manifest and keep them valid.
     assert 1 <= len(manifest["categories"]) <= 3

@@ -86,6 +86,11 @@ class SensorSpec:
     device_class: SensorDeviceClass | None = None
     state_class: SensorStateClass | None = None
     unit_of_measurement: str | None = None
+    #: Allowed values for an ``SensorDeviceClass.ENUM`` sensor.  The value_fn
+    #: returns one of these machine keys; the human label lives in
+    #: ``entity.sensor.<translation_key>.state`` so turning a label into a
+    #: different wording never rewrites the history or a user's automation.
+    options: tuple[str, ...] | None = None
     entity_category: EntityCategory | None = None
     value_fn: Callable[[dict[str, Any]], Any] | None = None
     attrs_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None

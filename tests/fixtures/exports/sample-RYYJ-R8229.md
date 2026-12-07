@@ -67,7 +67,7 @@ controls:
     "phone": "**REDACTED**"
   },
   "expect": {
-    "work_status": "开机",
+    "work_status": "on",
     "fault_code": null
   }
 }

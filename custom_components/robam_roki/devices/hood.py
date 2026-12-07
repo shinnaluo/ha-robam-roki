@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import EntityCategory
 
 from ..api import as_int
@@ -15,9 +16,17 @@ FAULT_DESCRIPTIONS: dict[int, str] = {
     0: "正常",
 }
 
+#: Machine values of the work-status sensor.  They used to be the Chinese
+#: labels themselves, which put display wording into the recorder and into
+#: every user automation; the label now lives in the translations.
+WORK_OFF = "off"
+WORK_ON = "on"
+WORK_DELAYED_OFF = "delayed_off"
+WORK_STATUS_OPTIONS: tuple[str, ...] = (WORK_OFF, WORK_ON, WORK_DELAYED_OFF)
+
 
 def _hood_work_status(props: dict[str, Any]) -> str:
-    """Human label for the hood's work state.
+    """Machine value for the hood's work state.
 
     The protocol only reports ``workStatus`` 0/1 (off/on); unlike the Huawei
     A3C5 profile (100=关机, 101=开机, 102=延时关机) there is no separate
@@ -28,9 +37,9 @@ def _hood_work_status(props: dict[str, Any]) -> str:
     """
     status = as_int(props.get("workStatus", props.get("working_status")), 0)
     if status == 0:
-        return "关机"
+        return WORK_OFF
     timing = as_int(props.get("timing"), 0)
-    return "延时关机" if timing > 0 else "开机"
+    return WORK_DELAYED_OFF if timing > 0 else WORK_ON
 
 
 class HoodDriver(RokiDeviceDriver):
@@ -83,6 +92,8 @@ class HoodDriver(RokiDeviceDriver):
             SensorSpec(
                 key="work_status",
                 translation_key="work_status",
+                device_class=SensorDeviceClass.ENUM,
+                options=WORK_STATUS_OPTIONS,
                 icon="mdi:state-machine",
                 value_fn=_hood_work_status,
                 attrs_fn=lambda props: {
