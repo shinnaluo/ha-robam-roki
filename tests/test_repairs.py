@@ -130,8 +130,11 @@ class _FakeHass:
 
 
 class _FakeEntry:
-    def __init__(self, options: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self, options: dict[str, Any] | None = None, entry_id: str = ""
+    ) -> None:
         self.options = dict(options or {})
+        self.entry_id = entry_id
 
 
 class _FakeCoordinator:
@@ -140,10 +143,11 @@ class _FakeCoordinator:
         profiles_list: list[Any],
         devices: list[dict[str, Any]],
         options: dict[str, Any] | None = None,
+        entry_id: str = "",
     ) -> None:
         self.profiles = profiles_list
         self.devices = devices
-        self.entry = _FakeEntry(options)
+        self.entry = _FakeEntry(options, entry_id)
 
 
 def _user_dir(tmp_path: Path) -> Path:
@@ -337,6 +341,49 @@ def test_an_issue_from_a_previous_run_is_deleted_when_it_no_longer_applies(
         types.SimpleNamespace(translation_key="profile_parse_failed")
     )
     _refresh(hass, _FakeCoordinator([], [DEVICE]), user_dir)
+    assert (
+        "robam_roki",
+        "profile_parse_failed_old-yaml",
+    ) in hass.issue_registry.deleted
+
+
+# -- two accounts ------------------------------------------------------
+
+
+def test_two_accounts_do_not_delete_each_others_issues(tmp_path: Path) -> None:
+    """Each entry only knows its own devices, so each may only clear its own.
+
+    Without a per-entry scope the second account's refresh wiped the issues the
+    first one had just raised, and they reappeared on the next restart.
+    """
+    hass = _FakeHass(tmp_path)
+    first_dir = _user_dir(tmp_path / "one")
+    _write_yaml(first_dir, "bad.yaml", "schema: [unclosed")
+    first = _FakeCoordinator([], [DEVICE], entry_id="aaaa1111-0000-0000-0000-1")
+    _refresh(hass, first, first_dir)
+    issue_id = hass.issue_registry.created[0]["issue_id"]
+    assert issue_id.startswith("aaaa1111_")
+
+    # Second account, clean profile directory: nothing of its own to report.
+    second_dir = _user_dir(tmp_path / "two")
+    second = _FakeCoordinator([], [DEVICE], entry_id="bbbb2222-0000-0000-0000-2")
+    _refresh(hass, second, second_dir)
+
+    assert ("robam_roki", issue_id) not in hass.issue_registry.deleted
+    assert ("robam_roki", issue_id) in hass.issue_registry.issues
+
+
+def test_unscoped_issues_from_an_older_version_are_cleaned_up(
+    tmp_path: Path,
+) -> None:
+    # Issues created before the scope existed would otherwise linger forever.
+    hass = _FakeHass(tmp_path)
+    user_dir = _user_dir(tmp_path)
+    hass.issue_registry.issues[("robam_roki", "profile_parse_failed_old-yaml")] = (
+        types.SimpleNamespace(translation_key="profile_parse_failed")
+    )
+    coordinator = _FakeCoordinator([], [DEVICE], entry_id="aaaa1111-0000")
+    _refresh(hass, coordinator, user_dir)
     assert (
         "robam_roki",
         "profile_parse_failed_old-yaml",

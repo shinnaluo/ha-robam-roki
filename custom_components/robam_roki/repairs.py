@@ -43,6 +43,26 @@ def _slug(text: Any) -> str:
     return (cleaned or "item")[:48]
 
 
+def _issue_scope(entry: Any) -> str:
+    """Prefix that keeps one config entry's issues apart from another's.
+
+    Two accounts (two config entries) both refresh repairs, and each one only
+    knows its own devices.  Without a scope the second entry's refresh would
+    delete the issues the first one just created.  An entry without an
+    ``entry_id`` -- the offline tests build one with ``object.__new__`` -- keeps
+    the unscoped ids, so nothing changes there.
+    """
+    entry_id = str(getattr(entry, "entry_id", "") or "")
+    return f"{entry_id[:8]}_" if entry_id else ""
+
+
+def _is_legacy_issue(issue_id: str) -> bool:
+    """An id created before issues were scoped per config entry."""
+    return issue_id.startswith(
+        (ISSUE_PROFILE_PARSE, ISSUE_PROFILE_CONFLICT, ISSUE_UNVERIFIED)
+    )
+
+
 def _parse_issue_id(path: Path) -> str:
     return f"{ISSUE_PROFILE_PARSE}_{_slug(path.name)}"
 
@@ -237,8 +257,27 @@ async def async_refresh_issues(
     desired = await _async_desired_issues(
         hass, profiles, devices, user_dir, allow_unverified
     )
+    scope = _issue_scope(entry)
+    if scope:
+        desired = {
+            f"{scope}{issue_id}": {**spec, "issue_id": f"{scope}{issue_id}"}
+            for issue_id, spec in desired.items()
+        }
     existing = _existing_issue_ids(hass)
-    for issue_id in existing - set(desired):
+    # Only this entry's issues may be removed.  Unprefixed ids are leftovers
+    # from before the scope existed: drop them once so they get recreated with
+    # the prefix, instead of leaving a stale copy of every issue behind.
+    scoped = (
+        {issue_id for issue_id in existing if issue_id.startswith(scope)}
+        if scope
+        else existing
+    )
+    legacy = (
+        {issue_id for issue_id in existing - scoped if _is_legacy_issue(issue_id)}
+        if scope
+        else set()
+    )
+    for issue_id in (scoped - set(desired)) | legacy:
         ir.async_delete_issue(hass, DOMAIN, issue_id)
     for issue_id, spec in desired.items():
         if issue_id in existing:
@@ -255,5 +294,5 @@ async def async_refresh_issues(
         _LOGGER.debug(
             "repairs: %d active issue(s), %d stale removed",
             len(desired),
-            len(existing - set(desired)),
+            len((scoped - set(desired)) | legacy),
         )
