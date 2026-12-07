@@ -54,18 +54,20 @@ def build(output: Path) -> tuple[int, int, str]:
     if not files:
         raise SystemExit(f"no files found under {COMPONENT_DIR}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in files:
             relative = ARCHIVE_ROOT / path.relative_to(COMPONENT_DIR)
             info = zipfile.ZipInfo(str(relative).replace("\\", "/"), ZIP_TIMESTAMP)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
-            data = path.read_bytes()
-            archive.writestr(info, data)
-            digest.update(str(relative).encode("utf-8"))
-            digest.update(data)
-    return len(files), output.stat().st_size, digest.hexdigest()
+            archive.writestr(info, path.read_bytes())
+    # The hash reported is the archive's own, so it can be compared directly
+    # with `sha256sum robam_roki.zip` or the release asset.
+    return (
+        len(files),
+        output.stat().st_size,
+        hashlib.sha256(output.read_bytes()).hexdigest(),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
