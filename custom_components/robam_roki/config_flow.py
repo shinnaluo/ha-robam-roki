@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import types
 from datetime import UTC, datetime
@@ -252,13 +253,18 @@ class RobamRokiConfigFlow(ConfigFlow, domain=DOMAIN):
         they look like a hood).
         """
         supported: list[dict[str, Any]] = []
-        for device in devices:
+        # One request per device; asking them one after another made the first
+        # setup take up to half a minute per unreachable appliance.
+        results = await asyncio.gather(
+            *(client.async_get_properties(str(device["guid"])) for device in devices),
+            return_exceptions=True,
+        )
+        for device, result in zip(devices, results, strict=True):
             guid = str(device["guid"])
-            try:
-                properties = await client.async_get_properties(guid)
-            except RokiError as err:
-                _LOGGER.debug("Skipping %s: %s", guid, err)
+            if isinstance(result, BaseException):
+                _LOGGER.debug("Skipping %s: %s", guid, result)
                 continue
+            properties = result
             if not properties:
                 continue
             has_category = bool(str(device.get("dc") or "").strip())
