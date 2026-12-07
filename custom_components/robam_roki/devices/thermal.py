@@ -12,14 +12,45 @@ from .base import BinarySensorSpec, RokiDeviceDriver, SensorSpec
 
 # ``workState`` codes. 0 is deliberately not mapped here: it only means "not
 # cooking", and whether that is 关机 or 待机 depends on ``powerState``.
+#
+# The values are machine keys, not labels: the Chinese wording lives in
+# entity.sensor.work_status.state (shared with the hood's sensor) so rephrasing
+# a label never rewrites the recorder history or a user's automation.
+WORK_OFF = "off"
+WORK_COOLING = "cooling"
+WORK_IDLE = "idle"
+WORK_STANDBY = "standby"
+WORK_PREHEATING = "preheating"
+WORK_COOKING = "cooking"
+WORK_PAUSED = "paused"
+WORK_FINISHED = "finished"
+WORK_SCHEDULED = "scheduled"
+#: A code the map does not know.  An ENUM sensor whose value is outside its
+#: options refuses to write a state, so an unseen code gets a real option and
+#: the raw number stays in the ``work_state`` attribute for the user to report.
+WORK_UNKNOWN = "unknown_state"
+
 THERMAL_STATUS_MAP: dict[int, str] = {
-    1: "待机",
-    2: "预热中",
-    3: "工作中",
-    4: "暂停",
-    5: "完成",
-    6: "预约中",
+    1: WORK_STANDBY,
+    2: WORK_PREHEATING,
+    3: WORK_COOKING,
+    4: WORK_PAUSED,
+    5: WORK_FINISHED,
+    6: WORK_SCHEDULED,
 }
+
+WORK_STATUS_OPTIONS: tuple[str, ...] = (
+    WORK_OFF,
+    WORK_COOLING,
+    WORK_IDLE,
+    WORK_STANDBY,
+    WORK_PREHEATING,
+    WORK_COOKING,
+    WORK_PAUSED,
+    WORK_FINISHED,
+    WORK_SCHEDULED,
+    WORK_UNKNOWN,
+)
 
 _STAGE_WORD = {1: "One", 2: "Two", 3: "Three"}
 
@@ -128,12 +159,12 @@ def _work_text(props: dict[str, Any]) -> str | None:
         return None
     if code == 0:
         if not _is_powered(props):
-            return "关机"
+            return WORK_OFF
         cavity = _cavity_temp(props)
         if cavity is not None and cavity > COOLDOWN_ABOVE_C:
-            return "散热中"
-        return "待机"
-    return THERMAL_STATUS_MAP.get(code, f"状态{code}")
+            return WORK_COOLING
+        return WORK_IDLE
+    return THERMAL_STATUS_MAP.get(code, WORK_UNKNOWN)
 
 
 def _power_w(props: dict[str, Any]) -> int:
@@ -162,6 +193,8 @@ class ThermalCookerDriver(RokiDeviceDriver):
                 key="work_status",
                 translation_key="work_status",
                 icon="mdi:stove",
+                device_class=SensorDeviceClass.ENUM,
+                options=WORK_STATUS_OPTIONS,
                 value_fn=_work_text,
                 attrs_fn=lambda p: {
                     "work_state": _work_code(p),

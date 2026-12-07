@@ -20,7 +20,7 @@
     "lightSwitch": 1
   },
   "expect": {
-    "work_status": "预热中",
+    "work_status": "preheating",
     "current_temperature": 140,
     "top_temperature": 140,
     "bottom_temperature": 96,

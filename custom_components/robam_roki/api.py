@@ -23,7 +23,7 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any
 
 from aiohttp import ClientError, ClientResponseError, ClientSession, ClientTimeout
@@ -212,6 +212,44 @@ def as_int(value: Any, default: int = 0) -> int | None:
         return default
 
 
+def split_batch_properties(
+    data: Any, device_ids: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """Turn a batch ``property/latest`` answer into {deviceId: properties}.
+
+    Three shapes are accepted because the cloud has changed its envelope
+    before, and a wrong guess here would silently blank every device: a map
+    keyed by device id, a single ``{deviceId, data}`` envelope (the single
+    form, which is what a backend that ignores the list returns), and a list
+    of such envelopes.
+    """
+    wanted = [str(device_id) for device_id in device_ids]
+    result: dict[str, dict[str, Any]] = {}
+    if isinstance(data, Mapping):
+        for device_id in wanted:
+            entry = data.get(device_id)
+            if isinstance(entry, Mapping):
+                result[device_id] = normalize_properties(entry)
+        if result:
+            return result
+        device_id = str(data.get("deviceId") or "")
+        inner = data.get("data")
+        if device_id in wanted and isinstance(inner, Mapping):
+            result[device_id] = normalize_properties(inner)
+        return result
+    if isinstance(data, (list, tuple)):
+        for item in data:
+            if not isinstance(item, Mapping):
+                continue
+            device_id = str(item.get("deviceId") or item.get("deviceGuid") or "")
+            inner = item.get("data")
+            if inner is None:
+                inner = item.get("properties")
+            if device_id in wanted and isinstance(inner, Mapping):
+                result[device_id] = normalize_properties(inner)
+    return result
+
+
 def normalize_properties(data: Mapping[str, Any] | None) -> dict[str, Any]:
     """Convert numeric strings from the IoT shadow into numbers."""
     if not data:
@@ -236,6 +274,11 @@ def normalize_properties(data: Mapping[str, Any] | None) -> dict[str, Any]:
 
 class RokiClient:
     """Minimal async client for the ROKI cloud."""
+
+    #: This client can ask for several devices in one ``property/latest``
+    #: request.  The coordinator checks for ``is True`` so a test double
+    #: without the attribute keeps polling one device at a time.
+    supports_batch = True
 
     def __init__(
         self,
@@ -720,6 +763,32 @@ class RokiClient:
         if isinstance(properties, Mapping):
             return normalize_properties(properties)
         return {}
+
+    async def async_get_properties_many(
+        self, device_ids: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Latest properties for several devices in one request.
+
+        The endpoint takes ``deviceId`` as a list and answers with one entry
+        per device.  That is the same route the single form uses, so a backend
+        that does not understand the list rejects or ignores it -- the caller
+        treats a result that covers none of the requested devices as "not
+        supported" and stops asking.  A partial answer is not an error: the
+        devices that did come back are returned and the rest are re-asked one
+        by one.
+        """
+        ids = [str(device_id) for device_id in device_ids if device_id]
+        if not ids:
+            return {}
+        if len(ids) == 1:
+            return {ids[0]: await self.async_get_properties(ids[0])}
+        payload = await self._request(
+            "GET",
+            "/rest/iot/api/device/property/latest",
+            query={"deviceId": ids, "uid": self.user_id or ""},
+        )
+        data = self._check(payload).get("data")
+        return split_batch_properties(data, ids)
 
     async def async_invoke(
         self, device_id: str, function: str | int, params: Mapping[str, Any]

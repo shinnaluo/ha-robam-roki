@@ -100,7 +100,7 @@ def test_thermal_cooker_telemetry():
     }
 
     sensor_map = {s.key: s for s in driver.sensors()}
-    assert sensor_map["work_status"].value_fn(coordinator.data[guid]) == "工作中"
+    assert sensor_map["work_status"].value_fn(coordinator.data[guid]) == "cooking"
     assert sensor_map["current_temperature"].value_fn(coordinator.data[guid]) == 100
     assert sensor_map["target_temperature"].value_fn(coordinator.data[guid]) == 100
     assert sensor_map["remaining_time"].value_fn(coordinator.data[guid]) == 25
@@ -132,7 +132,7 @@ def test_steam_oven_micro_wave_payload():
     }
 
     sensor_map = {s.key: s for s in driver.sensors()}
-    assert sensor_map["work_status"].value_fn(properties) == "预热中"
+    assert sensor_map["work_status"].value_fn(properties) == "preheating"
     assert sensor_map["work_status"].attrs_fn(properties)["work_state"] == 2
     assert sensor_map["current_temperature"].value_fn(properties) == 140
     assert sensor_map["top_temperature"].value_fn(properties) == 140
@@ -148,7 +148,7 @@ def test_steam_oven_micro_wave_payload():
     assert bsensor_map["light"].is_on_fn(properties) is True
 
     properties.update({"workState": 3})
-    assert sensor_map["work_status"].value_fn(properties) == "工作中"
+    assert sensor_map["work_status"].value_fn(properties) == "cooking"
     assert sensor_map["estimated_power"].value_fn(properties) == HOLD_POWER_W
 
 
@@ -159,16 +159,47 @@ def test_thermal_idle_is_not_always_off():
     sensor_map = {s.key: s for s in driver.sensors()}
 
     unplugged = {"workState": 0, "powerState": 0, "curTopTemp": 30}
-    assert sensor_map["work_status"].value_fn(unplugged) == "关机"
+    assert sensor_map["work_status"].value_fn(unplugged) == "off"
     assert sensor_map["estimated_power"].value_fn(unplugged) == 0
 
     cooling = {"workState": 0, "powerState": 2, "curTopTemp": 130}
-    assert sensor_map["work_status"].value_fn(cooling) == "散热中"
+    assert sensor_map["work_status"].value_fn(cooling) == "cooling"
     assert sensor_map["estimated_power"].value_fn(cooling) == COOLDOWN_FAN_W
 
     idle = {"workState": 0, "powerState": 2, "curTopTemp": 35}
-    assert sensor_map["work_status"].value_fn(idle) == "待机"
+    assert sensor_map["work_status"].value_fn(idle) == "idle"
     assert sensor_map["estimated_power"].value_fn(idle) == 0
+
+
+def test_thermal_status_is_an_enum_with_a_placeholder_for_unknown_codes():
+    """Every value the hook can return must be one of the declared options.
+
+    Home Assistant refuses to write a state for an ENUM sensor whose value is
+    outside ``options``, so an unseen ``workState`` code has to land on a real
+    option -- the raw number stays in the attributes.
+    """
+    coordinator = MagicMock()
+    driver = SteamOvenDriver(coordinator, {"guid": "RZKY000000000004", "dc": "RZKY"})
+    spec = {s.key: s for s in driver.sensors()}["work_status"]
+
+    assert spec.device_class is SensorDeviceClass.ENUM
+    assert spec.options is not None
+    assert "unknown_state" in spec.options
+
+    samples = [
+        {"workState": code} for code in range(-1, 12)
+    ] + [
+        {"workState": 0, "powerState": 0},
+        {"workState": 0, "powerState": 2, "curTopTemp": 200},
+        {"workState": 0, "powerState": 2, "curTopTemp": 20},
+        {},
+    ]
+    for sample in samples:
+        value = spec.value_fn(sample)
+        assert value is None or value in spec.options
+
+    assert spec.value_fn({"workState": 9}) == "unknown_state"
+    assert spec.attrs_fn({"workState": 9})["work_state"] == 9
 
 
 def test_driver_factory_falls_back_to_properties():
@@ -202,3 +233,64 @@ def test_generic_driver_fallback():
     assert sensors[0].key == "raw_state"
     assert sensors[0].value_fn(coordinator.data[guid]) == "available"
     assert sensors[0].attrs_fn(coordinator.data[guid]) == {"foo": "bar", "voltage": 220}
+
+
+class _FakeCoordinator:
+    """A coordinator with just what the factory reads."""
+
+    def __init__(self, profiles=None, data=None):
+        self.profiles = profiles
+        self.data = data or {}
+
+
+def test_driver_factory_reuses_the_driver_for_one_device():
+    """Every entity asks for its driver while being created; ask once."""
+    coordinator = _FakeCoordinator()
+    device = {"guid": "RYYJ000000000001", "dc": "RYYJ", "dt": "82-i1"}
+
+    first = get_driver_for_device(coordinator, device)
+    second = get_driver_for_device(coordinator, dict(device))
+
+    assert isinstance(first, HoodDriver)
+    assert second is first
+
+
+def test_driver_cache_follows_a_profile_reload():
+    """Reloading profiles replaces the list, which must invalidate the cache."""
+    from custom_components.robam_roki.profiles import Profile
+
+    device = {"guid": "RRQZ000000000001", "dc": "RRQZ", "dt": "T1"}
+    stove = Profile(
+        id="stove", source="builtin", path=None, dc="RRQZ", dt=["T1"]
+    )
+    coordinator = _FakeCoordinator(profiles=[stove])
+
+    from custom_components.robam_roki.devices import ProfileDriver
+
+    first = get_driver_for_device(coordinator, device)
+    assert isinstance(first, ProfileDriver)
+    assert get_driver_for_device(coordinator, device) is first
+
+    # A reload hands the coordinator a new list object; the old entry is dead.
+    coordinator.profiles = list(coordinator.profiles)
+    again = get_driver_for_device(coordinator, device)
+    assert isinstance(again, ProfileDriver)
+    assert again is not first
+
+
+def test_driver_fallback_from_properties_is_never_cached():
+    """That answer can change the moment the appliance reports a temperature."""
+    coordinator = _FakeCoordinator(data={"X1": {}})
+    device = {"guid": "X1", "dc": "RZKX"}
+
+    assert isinstance(get_driver_for_device(coordinator, device), GenericDriver)
+
+    coordinator.data = {"X1": {"curTopTemp": 120}}
+    assert isinstance(get_driver_for_device(coordinator, device), ThermalCookerDriver)
+
+
+def test_driver_cache_is_per_coordinator():
+    device = {"guid": "RYYJ000000000002", "dc": "RYYJ"}
+    one, two = _FakeCoordinator(), _FakeCoordinator()
+
+    assert get_driver_for_device(one, device) is not get_driver_for_device(two, device)

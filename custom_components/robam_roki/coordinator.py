@@ -33,7 +33,6 @@ from .countdown import (
     Countdown,
     CountdownBook,
 )
-from .draft import strip_frame_envelope
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_ALLOW_UNVERIFIED_CONTROLS,
@@ -48,14 +47,12 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     LEARN_DEFAULT_SECONDS,
-    LEARN_GAP_SECONDS,
-    LEARN_MAX_ACTIONS,
-    LEARN_MAX_BODY_BYTES,
     LEARN_MAX_SECONDS,
     MAX_COUNTDOWN_MINUTES,
     MQTT_POLL_SECONDS,
     OFFLINE_AFTER_POLLS,
 )
+from . import learn
 from .mqtt import (
     CMD_FAN_LEVEL,
     CMD_FAN_LIGHT,
@@ -198,32 +195,11 @@ class _DeviceTransport:
 COUNTDOWN_LEVEL_REASSERT_SECONDS = 2.5
 
 
-#: Frames the official App sends just to read state (130 poll, 128 query).
-#: Real-device evidence: 60+ of the 68 recorded "actions" were these read-only
-#: frames, and their steady beat kept refreshing the group gap.
-IGNORED_LEARN_COMMANDS = frozenset({128, 130})
-
-
-def _device_from_topic(topic: str) -> str | None:
-    """Recover the device guid from a MQTT topic (/u/R8229/000000000000)."""
-    parts = str(topic).split("/")
-    if len(parts) < 4:
-        return None
-    guid = parts[2] + parts[3]
-    return guid or None
-
-
-def _snapshot_diff(
-    before: dict[str, Any], after: dict[str, Any]
-) -> dict[str, dict[str, Any]]:
-    """The property changes between two snapshots: key -> {from, to}."""
-    observed: dict[str, dict[str, Any]] = {}
-    for key in sorted(set(before) | set(after)):
-        old = before.get(key)
-        new = after.get(key)
-        if old != new:
-            observed[str(key)] = {"from": old, "to": new}
-    return observed
+# Kept as module-level names because the frame helpers are part of how the
+# coordinator reads a payload; the implementation lives in learn.py.
+IGNORED_LEARN_COMMANDS = learn.IGNORED_LEARN_COMMANDS
+_device_from_topic = learn.device_from_topic
+_snapshot_diff = learn.snapshot_diff
 
 
 class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -278,6 +254,9 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # Learning mode buffer; None when no session runs.  Memory only: a
         # reload drops it, which is exactly what the workflow asks for.
         self._learn: dict[str, Any] | None = None
+        # Set once when the cloud answers none of the devices in a batched
+        # property request; the rest of the run polls one device at a time.
+        self._batch_unsupported = False
 
     @property
     def device_ids(self) -> list[str]:
@@ -362,10 +341,7 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         known = dict(self.data or {})
         targets = [guid for guid in self.device_ids if self._should_poll(guid, known)]
-        results = await asyncio.gather(
-            *(self.client.async_get_properties(guid) for guid in targets),
-            return_exceptions=True,
-        )
+        results = await self._async_fetch_properties(targets)
 
         data: dict[str, dict[str, Any]] = known
         auth_errors = 0
@@ -409,6 +385,71 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._persist_session()
         self._schedule_online_refresh()
         return data
+
+    def _batch_polling_enabled(self) -> bool:
+        """Whether the cloud is asked for all polled devices in one request."""
+        if self.__dict__.get("_batch_unsupported"):
+            return False
+        return getattr(self.client, "supports_batch", False) is True
+
+    async def _async_fetch_properties(
+        self, targets: list[str]
+    ) -> list[Any]:
+        """One properties result per target, in order.
+
+        Several devices are asked in a single ``property/latest`` call.  A
+        backend that does not honour the list answers nothing (or only the
+        first device); that is detected once, latched, and the rest of the
+        session polls one device at a time, so an unsupported batch costs one
+        extra request per Home Assistant run and never loses an update.
+        """
+        self.__dict__.setdefault("_batch_unsupported", False)
+        if len(targets) > 1 and self._batch_polling_enabled():
+            try:
+                batch = await self.client.async_get_properties_many(targets)
+            except RokiAuthError as err:
+                return [err for _ in targets]
+            except Exception as err:  # noqa: BLE001 - any refusal means "no batch"
+                _LOGGER.debug(
+                    "Batch property query failed (%s); polling per device", err
+                )
+                self._batch_unsupported = True
+                batch = {}
+            else:
+                answered = [guid for guid in targets if guid in batch]
+                if not answered:
+                    _LOGGER.debug(
+                        "The cloud ignores the batched deviceId list; "
+                        "polling per device"
+                    )
+                    self._batch_unsupported = True
+            missing = [guid for guid in targets if guid not in batch]
+            fetched: dict[str, Any] = {}
+            if missing:
+                fetched = dict(
+                    zip(
+                        missing,
+                        await asyncio.gather(
+                            *(
+                                self.client.async_get_properties(guid)
+                                for guid in missing
+                            ),
+                            return_exceptions=True,
+                        ),
+                        strict=True,
+                    )
+                )
+            return [
+                batch[guid] if guid in batch else fetched.get(guid)
+                for guid in targets
+            ]
+
+        return list(
+            await asyncio.gather(
+                *(self.client.async_get_properties(guid) for guid in targets),
+                return_exceptions=True,
+            )
+        )
 
     def _should_poll(self, guid: str, known: dict[str, dict[str, Any]]) -> bool:
         """Whether the REST property endpoint is worth asking about ``guid``.
@@ -873,20 +914,14 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         properties = dict(
             (self.__dict__.get("data") or {}).get(device_id) or {}
         )
-        started = self._now()
-        state: dict[str, Any] = {
-            "guid": device_id,
-            "started_at": started,
-            "started_monotonic": time.monotonic(),
-            "deadline": started + timedelta(seconds=seconds),
-            "last_snapshot": properties,
-            "actions": [],
-            "groups_detail": [],
-            "group_start": 0,
-            "groups": 0,
-            "last_frame_at": None,
-            "cancel": None,
-        }
+        state = learn.new_session(
+            device_id,
+            properties,
+            seconds,
+            now=self._now(),
+            monotonic=time.monotonic(),
+        )
+        seconds = state["seconds"]
         self._learn = state
         self._state("_learned_groups").pop(device_id, None)
         state["cancel"] = self._schedule_learn_timeout(seconds)
@@ -952,18 +987,13 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._state("_learned_groups")[str(state["guid"])] = list(
             state["groups_detail"]
         )
-        actions = [
-            {
-                "index": index + 1,
-                "command": action["command"],
-                "body_hex": action["body_hex"],
-                "observed": action["observed"],
-                "truncated": action["truncated"],
-            }
-            for index, action in enumerate(state["actions"])
-        ]
+        actions = learn.result_actions(state)
         self._notify(
-            self._learn_result_text(str(state["guid"]), actions),
+            learn.result_text(
+                self._device_name(str(state["guid"])),
+                str(state["guid"]),
+                actions,
+            ),
             title="ROBAM ROKI 学习模式",
         )
         return {"device_id": state["guid"], "actions": actions}
@@ -984,118 +1014,29 @@ class RokiCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         ]
 
     def _record_learn_frame(self, topic: str, payload: bytes) -> None:
-        """Record one inbound frame if a session is watching this device.
-
-        The raw payload is inspected before decoding, because the whole point
-        is to capture commands this integration does not understand yet.
-        """
+        """Hand one inbound frame to the learn buffer, if a session runs."""
         state = self.__dict__.get("_learn")
-        if state is None or len(payload) < 18:
+        if state is None:
             return
-        device_id = _device_from_topic(topic)
-        if device_id is None or device_id != str(state["guid"]):
-            return
-        if payload[17] in IGNORED_LEARN_COMMANDS:
-            # Polls/queries are reads, not user actions; recording them would
-            # also refresh last_frame_at and collapse the whole session into
-            # one group.
-            return
-        try:
-            source = payload[:17].decode("ascii")
-        except UnicodeDecodeError:
-            return
-        if source == device_id:
-            return  # the appliance reporting its own state
         client = self.__dict__.get("client")
-        if client is not None and source == str(
-            getattr(client, "app_guid", "") or ""
-        ):
-            return  # our own command (auto-off, an entity click)
-        now = time.monotonic()
-        last = state["last_frame_at"]
-        if last is None:
-            state["groups"] = 1
-        elif now - last > LEARN_GAP_SECONDS:
-            self._close_learn_group(state)
-            if state["groups"] >= LEARN_MAX_ACTIONS:
-                return
-            state["groups"] += 1
-        action_offset = int(
-            (now - state["started_monotonic"]) * 1000
+        learn.record_frame(
+            state,
+            topic,
+            payload,
+            snapshot=self._snapshot_for(str(state["guid"])),
+            app_guid=str(getattr(client, "app_guid", "") or "") or None,
         )
-        body = payload[18:]
-        truncated = len(body) > LEARN_MAX_BODY_BYTES
-        state["actions"].append(
-            {
-                "offset_ms": action_offset,
-                "command": payload[17],
-                "body_hex": strip_frame_envelope(
-                    body[:LEARN_MAX_BODY_BYTES].hex()
-                ),
-                "truncated": truncated,
-                "observed": {},
-            }
-        )
-        state["last_frame_at"] = now
+
+    def _snapshot_for(self, device_id: str) -> dict[str, Any]:
+        """The properties the coordinator currently holds for a device."""
+        return dict((self.__dict__.get("data") or {}).get(device_id) or {})
 
     def _close_learn_group(self, state: dict[str, Any]) -> None:
         """Attach the property diff observed at the end of the current group."""
-        actions = state["actions"]
-        start = state["group_start"]
-        if start >= len(actions):
-            return
-        snapshot = dict(
-            (self.__dict__.get("data") or {}).get(str(state["guid"])) or {}
-        )
-        observed = _snapshot_diff(state["last_snapshot"], snapshot)
-        state["last_snapshot"] = snapshot
-        group_actions = actions[start:]
-        for action in group_actions:
-            action["observed"] = observed
-        state["groups_detail"].append(
-            {
-                "frames": [
-                    {
-                        "command": action["command"],
-                        "body_hex": action["body_hex"],
-                    }
-                    for action in group_actions
-                ],
-                "observed": observed,
-            }
-        )
-        state["group_start"] = len(actions)
+        learn.close_group(state, self._snapshot_for(str(state["guid"])))
 
-    def _learn_result_text(
-        self, device_id: str, actions: list[dict[str, Any]]
-    ) -> str:
-        name = self.device_info_for(device_id).get("name") or device_id
-        if not actions:
-            return (
-                f"学习结束：{name} 没有记录到任何动作。\n"
-                "请确认官方 App 与 HA 登录的是同一个云端账号，"
-                "且操作确实发到了这台设备。\n"
-                "失败分支：python tools/roki_cli.py collect "
-                f"--device {device_id} --mark <标签>，然后 "
-                "python tools/roki_cli.py draft <bundle>。"
-            )
-        lines = [f"学习结束：{name} 共 {len(actions)} 个动作："]
-        for action in actions:
-            line = (
-                f"  #{action['index']} command={action['command']} "
-                f"body={action['body_hex']}"
-            )
-            if action["truncated"]:
-                line += "（body 已截断到 64 字节）"
-            observed = action.get("observed") or {}
-            if observed:
-                effects = ", ".join(
-                    f"{key} {change['from']}→{change['to']}"
-                    for key, change in observed.items()
-                )
-                line += f"（观察到 {effects}）"
-            lines.append(line)
-        return "\n".join(lines)
+    def _device_name(self, device_id: str) -> str:
+        return self.device_info_for(device_id).get("name") or device_id
 
     def _notify(self, message: str, *, title: str) -> None:
         """Create a persistent notification without depending on HA at import."""

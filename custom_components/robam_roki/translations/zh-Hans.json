@@ -65,7 +65,16 @@
         "state": {
           "off": "关机",
           "on": "开机",
-          "delayed_off": "延时关机"
+          "delayed_off": "延时关机",
+          "cooling": "散热中",
+          "idle": "空闲",
+          "standby": "待机",
+          "preheating": "预热中",
+          "cooking": "工作中",
+          "paused": "暂停",
+          "finished": "完成",
+          "scheduled": "预约中",
+          "unknown_state": "未识别状态"
         }
       },
       "remaining_time": {

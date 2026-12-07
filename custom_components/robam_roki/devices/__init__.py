@@ -123,6 +123,34 @@ def _profile_driver(
     return ProfileDriver(coordinator, device, profile, base)
 
 
+def _driver_cache(coordinator: Any) -> dict[tuple[str, str, str], tuple[Any, RokiDeviceDriver]] | None:
+    """The per-coordinator driver cache, created on first use.
+
+    Returning None disables caching: a coordinator that refuses new attributes
+    (some tests use a bare object) simply builds a driver each time.
+    """
+    cache = getattr(coordinator, "_driver_cache", None)
+    if isinstance(cache, dict):
+        return cache
+    cache = {}
+    try:
+        coordinator._driver_cache = cache
+    except AttributeError:  # slots / frozen coordinator
+        return None
+    return cache
+
+
+def _cache_key(device: dict[str, Any]) -> tuple[str, str, str] | None:
+    guid = str(device.get("guid") or "")
+    if not guid:
+        return None
+    return (
+        guid,
+        str(device.get("dc") or "").strip().upper(),
+        str(device.get("dt") or "").strip().upper(),
+    )
+
+
 def get_driver_for_device(coordinator: Any, device: dict[str, Any]) -> RokiDeviceDriver:
     """Instantiate and return the appropriate driver for a device.
 
@@ -136,23 +164,51 @@ def get_driver_for_device(coordinator: Any, device: dict[str, Any]) -> RokiDevic
     Before giving up on an unknown/missing ``dc``, the cached properties are
     inspected: a hood reports ``level``, a cooking appliance reports
     ``workState``/``setTemp``/``curTopTemp``.
+
+    Devices whose category identifies the driver (a built-in ``dc`` or a
+    matching profile) are cached per ``(guid, dc, dt)``.  Every entity asks for
+    its driver while it is being created, so a hood with 20 entities used to
+    run the profile match 20 times per platform.  The entry is tied to the
+    profile list object, so reloading profiles (which replaces the list)
+    drops the whole cache on the next lookup.  Resolutions that fell back to
+    the reported properties are never cached: that answer can change as soon
+    as the appliance reports a temperature.
     """
+    cache = _driver_cache(coordinator)
+    key = _cache_key(device)
+    profiles = getattr(coordinator, "profiles", None)
+    cached = cache.get(key) if cache is not None and key is not None else None
+    if cached is not None and cached[0] is profiles:
+        return cached[1]
+
+    driver, stable = _resolve_driver(coordinator, device)
+    if cache is not None and key is not None and stable:
+        cache[key] = (profiles, driver)
+    return driver
+
+
+def _resolve_driver(
+    coordinator: Any, device: dict[str, Any]
+) -> tuple[RokiDeviceDriver, bool]:
+    """Build the driver; the flag says whether the answer is device-stable."""
     profile = _match_device_profile(coordinator, device)
     if profile is not None:
-        return _profile_driver(coordinator, device, profile)
+        return _profile_driver(coordinator, device, profile), True
 
     raw_dc = device.get("dc")
     dc = str(raw_dc).upper().strip() if raw_dc else ""
     driver_cls = DRIVER_REGISTRY.get(dc)
-    if driver_cls is None:
-        properties = _cached_properties(coordinator, device)
-        if "level" in properties:
-            driver_cls = HoodDriver
-        elif any(key in properties for key in THERMAL_HINT_KEYS):
-            driver_cls = ThermalCookerDriver
-        else:
-            driver_cls = GenericDriver if dc else HoodDriver
-    return driver_cls(coordinator, device)
+    if driver_cls is not None:
+        return driver_cls(coordinator, device), True
+
+    properties = _cached_properties(coordinator, device)
+    if "level" in properties:
+        driver_cls = HoodDriver
+    elif any(key in properties for key in THERMAL_HINT_KEYS):
+        driver_cls = ThermalCookerDriver
+    else:
+        driver_cls = GenericDriver if dc else HoodDriver
+    return driver_cls(coordinator, device), False
 
 
 __all__ = [

@@ -526,3 +526,107 @@ def test_a_slow_cloud_does_not_stack_online_refreshes():
     instance._schedule_online_refresh()
     instance._schedule_online_refresh()
     assert instance.hass.foreground == 1
+
+
+# -- batched property polling -------------------------------------------
+
+
+OTHER_REST = {
+    "guid": "R9700abcdef09999",
+    "name": "烤箱9700",
+    "dt": "R9700",
+    "deviceSource": 1,
+}
+
+
+class _BatchClient(_PollClient):
+    """A poll client that also answers the batch form."""
+
+    supports_batch = True
+
+    def __init__(self, properties=None, batch=None, error=None):
+        super().__init__(properties)
+        self.batch = batch or {}
+        self.error = error
+        self.batch_calls: list[list[str]] = []
+
+    async def async_get_properties_many(self, guids):
+        self.batch_calls.append(list(guids))
+        if self.error is not None:
+            raise self.error
+        return {
+            guid: dict(value) for guid, value in self.batch.items() if guid in guids
+        }
+
+
+def _batch_coordinator(batch=None, error=None, data=None):
+    devices = [REST_DEVICE, OTHER_REST]
+    instance = _make_coordinator(devices)
+    instance.client = _BatchClient(data or {}, batch=batch, error=error)
+    instance.data = dict(data or {})
+    return instance
+
+
+def test_two_devices_are_asked_for_in_one_request():
+    instance = _batch_coordinator(
+        batch={REST_GUID: {"power": 1}, OTHER_REST["guid"]: {"power": 0}}
+    )
+    data = asyncio.run(instance._async_update_data())
+
+    assert instance.client.batch_calls == [[REST_GUID, OTHER_REST["guid"]]]
+    assert instance.client.polls == []  # no per-device request was needed
+    assert data[REST_GUID] == {"power": 1}
+    assert data[OTHER_REST["guid"]] == {"power": 0}
+
+
+def test_a_partial_batch_only_re_asks_the_devices_it_missed():
+    instance = _batch_coordinator(
+        batch={REST_GUID: {"power": 1}},
+        data={REST_GUID: {"power": 1}, OTHER_REST["guid"]: {"power": 0}},
+    )
+    data = asyncio.run(instance._async_update_data())
+
+    assert instance.client.polls == [OTHER_REST["guid"]]
+    assert data[REST_GUID] == {"power": 1}
+    assert data[OTHER_REST["guid"]] == {"power": 0}
+    assert instance._batch_unsupported is False
+
+
+def test_a_cloud_that_ignores_the_list_falls_back_and_stays_fallen_back():
+    # The endpoint answers for the first device only when the backend does not
+    # understand a list; that must be detected once, not every interval.
+    instance = _batch_coordinator(
+        batch={},
+        data={REST_GUID: {"power": 1}, OTHER_REST["guid"]: {"power": 0}},
+    )
+    data = asyncio.run(instance._async_update_data())
+
+    assert instance._batch_unsupported is True
+    assert set(instance.client.polls) == {REST_GUID, OTHER_REST["guid"]}
+    assert data[REST_GUID] == {"power": 1}
+
+    instance.client.polls.clear()
+    asyncio.run(instance._async_update_data())
+    assert len(instance.client.batch_calls) == 1  # not asked again
+    assert set(instance.client.polls) == {REST_GUID, OTHER_REST["guid"]}
+
+
+def test_a_rejected_batch_is_not_an_outage():
+    instance = _batch_coordinator(
+        error=coordinator_module.RokiApiError("bad request"),
+        data={REST_GUID: {"power": 1}, OTHER_REST["guid"]: {"power": 0}},
+    )
+    data = asyncio.run(instance._async_update_data())
+
+    assert instance._batch_unsupported is True
+    assert data[REST_GUID] == {"power": 1}
+    assert data[OTHER_REST["guid"]] == {"power": 0}
+
+
+def test_one_device_is_never_batched():
+    instance = _batch_coordinator(batch={REST_GUID: {"power": 1}})
+    instance.devices = [REST_DEVICE]
+    asyncio.run(instance._async_update_data())
+
+    assert instance.client.batch_calls == []
+    assert instance.client.polls == [REST_GUID]

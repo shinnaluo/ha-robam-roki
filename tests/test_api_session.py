@@ -385,3 +385,35 @@ def test_a_stored_digest_is_not_hashed_twice() -> None:
         assert session.forms[0]["password"] == digest
 
     _run(scenario)
+
+# -- batched property answers -------------------------------------------
+
+
+def test_a_batch_answer_keyed_by_device_is_split():
+    data = {"AAA": {"level": "3", "power": 1}, "BBB": {"power": 0}}
+    result = api.split_batch_properties(data, ["AAA", "BBB"])
+    assert result == {"AAA": {"level": 3, "power": 1}, "BBB": {"power": 0}}
+
+
+def test_a_single_envelope_answer_is_recognised():
+    """A backend that ignores the list answers for one device, single-style."""
+    data = {"deviceId": "BBB", "data": {"power": "1"}}
+    result = api.split_batch_properties(data, ["AAA", "BBB"])
+    assert result == {"BBB": {"power": 1}}
+
+
+def test_a_list_answer_is_recognised():
+    data = [
+        {"deviceId": "AAA", "data": {"level": 2}},
+        {"deviceId": "BBB", "properties": {"power": 0}},
+        {"deviceId": "CCC", "data": {"power": 1}},
+    ]
+    result = api.split_batch_properties(data, ["AAA", "BBB"])
+    assert result == {"AAA": {"level": 2}, "BBB": {"power": 0}}
+
+
+def test_an_empty_batch_answer_yields_nothing():
+    # None of the accepted shapes: the caller has to fall back, not blank.
+    assert api.split_batch_properties(None, ["AAA"]) == {}
+    assert api.split_batch_properties({"data": None}, ["AAA"]) == {}
+    assert api.split_batch_properties({}, ["AAA"]) == {}

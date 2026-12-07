@@ -65,7 +65,16 @@
         "state": {
           "off": "Off",
           "on": "On",
-          "delayed_off": "Delayed off"
+          "delayed_off": "Delayed off",
+          "cooling": "Cooling down",
+          "idle": "Idle",
+          "standby": "Standby",
+          "preheating": "Preheating",
+          "cooking": "Cooking",
+          "paused": "Paused",
+          "finished": "Finished",
+          "scheduled": "Scheduled",
+          "unknown_state": "Unrecognised state"
         }
       },
       "remaining_time": {
