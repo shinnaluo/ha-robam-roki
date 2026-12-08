@@ -114,6 +114,28 @@ def test_normalize_properties():
     ) == {"level": 2, "faultCode": 0, "name": "x", "flag": True}
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("12", 12),
+        (" 12 ", 12),
+        ("-5", -5),
+        ("-0", 0),
+        ("+5", "+5"),  # the shadow never sends a plus sign; kept verbatim
+        ("--5", "--5"),  # used to pass the digit test and then raise in int()
+        ("-", "-"),
+        ("", ""),
+        ("1.5", "1.5"),
+        ("0x10", "0x10"),
+    ],
+)
+def test_normalize_properties_only_converts_plain_integers(raw, expected):
+    # A stripped sign plus digits is the one numeric shape the shadow emits;
+    # everything else must survive untouched so no reading of a property can be
+    # rewritten into a different value.
+    assert api.normalize_properties({"value": raw}) == {"value": expected}
+
+
 def test_form_body_drops_empty_fields():
     # Mirrors EncryptUtil.bodyToString: Java's String.split drops trailing
     # empty strings, so "smsCode=" becomes ["smsCode"] and is skipped.

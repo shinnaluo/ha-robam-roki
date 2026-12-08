@@ -13,7 +13,7 @@ class GenericDriver(RokiDeviceDriver):
     category_code = "GENERIC"
     category_name = "Generic Appliance"
 
-    def sensors(self) -> list[SensorSpec]:
+    def _build_sensors(self) -> list[SensorSpec]:
         """Provide a diagnostic sensor exposing raw properties in attributes."""
         return [
             SensorSpec(

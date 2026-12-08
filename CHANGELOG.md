@@ -5,22 +5,78 @@
 
 ## [未发布]
 
-只有 CI 基线，没有行为变化，因此不发版。
+（本轮改动已随 0.9.1 发布，此处留空给下一轮。）
 
+## [0.9.1] - 2026-12-09
+
+一轮只动内部的收尾：没有新设备、没有新实体、用户可见的行为只有一处——重复的推送帧
+不再把每个实体重算一遍。实测数据来自 `tools/bench_runtime.py`（4 台 REST 设备、
+每台 51 个属性）：一次轮询本身约 33 µs，所以这轮修的不是“算得太慢”，而是重复劳动。
+
+### 性能
+
+- **设备列表改为一次建索引**。`device_ids` 原来每次访问都新建一份 list，
+  `is_rest_device()`/`device_info_for()` 每次线性walk一遍设备表，而 `mqtt_device_ids`
+  是“对每个设备再判一次 transport”，n 台设备就是 O(n²)。现在 `__init__` 里一次性
+  建好 tuple / dict / frozenset，`devices` 被整体替换（重扫、测试）时按列表身份自动重建。
+  SSE/MQTT 收帧路径的 `in self.device_ids`（list 扫描）也改成 dict 命中。
+  实测：`mqtt_device_ids` 1.15 µs → 0.17 µs，`_fleet_is_idle` 1.39 µs → 0.37 µs。
+- **driver 的传感器/命令表只构建一次**。`ProfileDriver.sensors()` 每次调用都会重做
+  base 合并、枚举转换和 `dataclasses.replace`，而 sensor/binary_sensor/button 三个平台
+  各调一次，fan/light/number/select 又各自要命令表。现在按实例缓存（driver 本来就按
+  设备缓存，且与 profile 列表同生命周期），对外仍返回浅拷贝，调用方改动自己的副本
+  不会污染缓存。副作用是坏 profile 行不再被 7 个平台各警告一次。
+  实测：`ProfileDriver.sensors()` 10.0 µs → 0.18 µs。
+- **重复的推送帧大多不再发布**。SSE 流和 MQTT 每 10 s 的轮询应答经常携带和当前完全相同的
+  快照，过去每一帧都会 `async_set_updated_data`，把该设备的全部实体重算一遍 state 与
+  attributes，并顺手把「在线」传感器的「最近上报」时间戳改一次——每台 MQTT 油烟机因此
+  每天往 recorder 写近 8600 条只有时间戳不同的记录。现在先归一化、与现有值逐键比较，
+  没有新键也没有新值就丢弃这一帧。丢弃是有上限的：同一设备距上次发布超过
+  `OFFLINE_AFTER_POLLS × MQTT 轮询间隔`（50 s）时，重复帧照常发布，所以新鲜度属性不会
+  被冻住，而写入量降到约 1/5。MQTT 的 `_last_seen` 由收帧处自己打点，不依赖发布。
+- **空快照 debounce 不再整份复制**。所有设备都正常上报时（最常见路径），原来也会
+  `dict(data)` 复制一遍；现在只在确实要“暂存上一轮值”时才重建，否则原样透传。
+- **`normalize_properties` 走快路**：纯数字串不再先 `strip()` 再 `lstrip("-")` 造两个副本，
+  非字符串属性直接透传。51 键 6.8 µs → 5.1 µs。
+- **`RokiEntity.prop()` 只取一次 `properties`**：原来 `key in self.properties` 与
+  `self.properties[key]` 各读一遍 coordinator 数据，每次 state 写入都发生。
+
+### 修复
+
+- **`normalize_properties("--5")` 不再抛 `ValueError`**。旧的判断是
+  `text.lstrip("-").isdigit()`，两个负号也会通过，然后死在 `int("--5")` 上；现在只接受
+  一个可选负号，其余形态原样保留。
+- **测试桩不再整体替换 `homeassistant.exceptions`**。`test_online_state.py` 自带的 stub
+  会把 conftest 装好的模块换掉，导致单独跑 `tests/test_profile_driver.py` 时
+  `ConfigEntryNotReady` 丢失、两项测试失败（全量跑碰巧因导入顺序通过）。改为在已有
+  模块上补齐，跑任意子集都一致。
+
+### 工程
+
+- 新增 `tools/bench_runtime.py`：借用 `tests/conftest.py` 的 stub 直接量轮询、索引、
+  driver 表和单实体 state 的耗时，只打印不断言，用来对比前后版本。
 - **真实 HA 的回归基线从 2026.2.3 提到 2026.10.4**：`real-home-assistant` 作业改用
   Python 3.14 + `pytest-homeassistant-custom-component==0.13.375`（该版本钉住
   `homeassistant==2026.10.4`，是 harness 跟上的最新 HA；2026.12 还没有对应版本）。
   静态核对过 2026.11/2026.12 的破坏性变更：本集成没有用被弃用的 `ATTR_IDENTIFIERS`
   等 device info 常量，`DeviceInfo` 全走关键字参数，flow result 只用
-  `async_show_form`/`async_abort`，不受影响。
-- **stub 套件也跑 3.14**：`pytest` 矩阵加一档，跟真实 HA 作业保持同一个解释器。
-- 两处测试里的 `asyncio.iscoroutinefunction` 换成 `inspect.iscoroutinefunction`：
-  前者在 3.14 起弃用、3.16 移除。
-- `hacs.json` 的 `homeassistant: 2024.11.0` **没有上调**：它是安装门槛，上调会直接
-  掐掉老版本用户通过 HACS 收更新的通道，而收益只是“声明更贴近实测”。README 里改为
-  写明实测基线，不再默认老版本一定兼容。
+  `async_show_form`/`async_abort`，不受影响。`hacs.json` 的安装门槛没上调，理由同
+  0.9.0：上调会掐掉老版本用户经 HACS 收更新的通道，README 改为写明实测基线。
+- 把 `ruff` 的扩展规则集（F/B/SIM/C4/PERF/ARG/RET/UP）清到只剩 ARG——剩下 20 条都是
+  HA 要求的平台函数签名（`hass`/`config_entry`）和协议回调的未用参数，删掉会破坏接口。
+  PERF401 五处改 `extend`，SIM300 四处“要求能力 ⊆ 可用能力”的判断收进
+  `devices/base.py:platform_allows()`，C420 一处改 `dict.fromkeys`。
+
+### 测试
+
+- 离线套件 861 → **886 项通过**，覆盖率 86.17%（门槛 85%）。新增：设备索引（未知 guid、
+  列表替换重建、只构建一次）、spec 表缓存（三张表各自复用、副本隔离、坏行只警告一次、
+  改 profile 需重建 driver）、debounce 透传与暂存、重复帧/静默上限/新键/新值四种发布
+  路径、`normalize_properties` 的十种输入。
+- `tests_ha` 6 项在真实 HA 2026.10.4 上通过；`ruff check custom_components` 干净。
 
 ## [0.9.0] - 2026-12-07
+
 
 一次“把欠账还清”的版本：不新增设备支持，减少一个会失败的控制、减少无意义的云端请求，
 并把发布和测试的门槛写进代码。**升级后 REST 接入的油烟机会少一个「倒计时」实体**，

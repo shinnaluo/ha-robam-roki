@@ -16,7 +16,7 @@ from .api import RokiAuthError, RokiError
 from .const import COUNTDOWN_TICK_SECONDS, MAX_COUNTDOWN_MINUTES
 from .coordinator import RokiCoordinator
 from .devices import get_driver_for_device
-from .devices.base import allowed_capabilities, experimental_attributes
+from .devices.base import experimental_attributes, platform_allows
 from .entity import RokiEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,9 +48,10 @@ async def async_setup_entry(
     async_add_entities(
         RokiHoodCountdown(coordinator, device)
         for device in coordinator.devices
-        if _REQUIRED_CAPABILITIES
-        <= allowed_capabilities(
-            get_driver_for_device(coordinator, device), coordinator
+        if platform_allows(
+            _REQUIRED_CAPABILITIES,
+            get_driver_for_device(coordinator, device),
+            coordinator,
         )
     )
 

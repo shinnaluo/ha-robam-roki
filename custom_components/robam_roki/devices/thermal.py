@@ -187,7 +187,7 @@ class ThermalCookerDriver(RokiDeviceDriver):
     """Driver managing Ovens, Steam Ovens, Microwaves and Sterilizers."""
 
 
-    def sensors(self) -> list[SensorSpec]:
+    def _build_sensors(self) -> list[SensorSpec]:
         return [
             SensorSpec(
                 key="work_status",
@@ -268,7 +268,7 @@ class ThermalCookerDriver(RokiDeviceDriver):
             ),
         ]
 
-    def binary_sensors(self) -> list[BinarySensorSpec]:
+    def _build_binary_sensors(self) -> list[BinarySensorSpec]:
         return [
             BinarySensorSpec(
                 key="door",

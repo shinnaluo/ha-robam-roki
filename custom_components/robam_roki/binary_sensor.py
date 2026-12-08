@@ -31,8 +31,10 @@ async def async_setup_entry(
 
     for device in coordinator.devices:
         driver = get_driver_for_device(coordinator, device)
-        for spec in driver.binary_sensors():
-            entities.append(RokiDriverBinarySensor(coordinator, device, spec))
+        entities.extend(
+            RokiDriverBinarySensor(coordinator, device, spec)
+            for spec in driver.binary_sensors()
+        )
         # Global connectivity diagnostic sensor per device
         entities.append(RokiOnlineSensor(coordinator, device))
 

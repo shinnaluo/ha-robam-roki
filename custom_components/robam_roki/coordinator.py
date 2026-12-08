@@ -90,6 +90,35 @@ _MQTT_PROPERTY_COMMANDS: dict[str, int] = {
 }
 
 
+class _DeviceIndex:
+    """One pass over the device list, answering the questions the hot paths ask.
+
+    ``device_ids`` was rebuilt as a fresh list on every access, and every lookup
+    behind ``device_info_for`` re-walked the list; ``mqtt_device_ids`` walked it
+    once per device, so a fleet of ``n`` devices cost ``n^2`` comparisons on
+    each push frame.  The list is immutable for the life of a coordinator, so
+    the answers belong in an index built once.
+    """
+
+    __slots__ = ("devices", "ids", "by_id", "rest_ids", "mqtt_ids")
+
+    def __init__(self, devices: list[dict[str, Any]]) -> None:
+        self.devices = devices
+        self.ids: tuple[str, ...] = tuple(str(device["guid"]) for device in devices)
+        self.by_id: dict[str, dict[str, Any]] = {
+            str(device["guid"]): device for device in devices
+        }
+        # IoT/SSE devices (deviceSource == 1) use the REST write API.
+        self.rest_ids: frozenset[str] = frozenset(
+            guid
+            for guid in self.ids
+            if str(self.by_id[guid].get("deviceSource")) == "1"
+        )
+        self.mqtt_ids: tuple[str, ...] = tuple(
+            guid for guid in self.ids if guid not in self.rest_ids
+        )
+
+
 class _DeviceTransport:
     """Bind the declarative executor to one device and its channel.
 
@@ -245,6 +274,9 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         # Wall clock (time.time) of the last inbound frame per device, used to
         # decide whether a hood has gone quiet.
         self._last_seen: dict[str, float] = {}
+        # Monotonic clock of the last published snapshot per device, so a run of
+        # identical frames cannot freeze the freshness attributes.
+        self._last_publish: dict[str, float] = {}
         # Cloud-side online codes for REST/SSE devices, refreshed in step with
         # the coordinator interval.
         self._cloud_online: dict[str, int | None] = {}
@@ -266,22 +298,36 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     @property
     def device_ids(self) -> list[str]:
-        return [str(device["guid"]) for device in self.devices]
+        return list(self._index().ids)
+
+    def _index(self) -> _DeviceIndex:
+        """The device list, indexed once and rebuilt only if it is replaced.
+
+        ``devices`` is assigned once in ``__init__`` and only read afterwards, so
+        the identity of the list is a sound cache key: a coordinator that swaps
+        in a new list (a rescan, or a test) gets a freshly built index.  The
+        lookup tolerates a coordinator built with ``object.__new__``, which is
+        how some tests skip the constructor.
+        """
+        devices = self.__dict__.get("devices") or []
+        cached = self.__dict__.get("_device_index")
+        if cached is not None and cached.devices is devices:
+            return cached
+        index = _DeviceIndex(devices)
+        self._device_index = index
+        return index
 
     def device_info_for(self, guid: str) -> dict[str, Any]:
-        for device in self.devices:
-            if str(device.get("guid")) == guid:
-                return device
-        return {"guid": guid, "name": guid}
+        device = self._index().by_id.get(guid)
+        return device if device is not None else {"guid": guid, "name": guid}
 
     def is_rest_device(self, guid: str) -> bool:
         """IoT/SSE devices (``deviceSource == 1``) use the REST write API."""
-        source = self.device_info_for(guid).get("deviceSource")
-        return str(source) == "1"
+        return guid in self._index().rest_ids
 
     @property
     def mqtt_device_ids(self) -> list[str]:
-        return [guid for guid in self.device_ids if not self.is_rest_device(guid)]
+        return list(self._index().mqtt_ids)
 
     # -- online state -----------------------------------------------------
 
@@ -371,7 +417,9 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         known = dict(self.data or {})
-        targets = [guid for guid in self.device_ids if self._should_poll(guid, known)]
+        targets = [
+            guid for guid in self._index().ids if self._should_poll(guid, known)
+        ]
         results = await self._async_fetch_properties(targets)
 
         data: dict[str, dict[str, Any]] = known
@@ -424,10 +472,10 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         Only REST devices are considered: MQTT hoods are polled on their own
         fixed cadence and are unaffected by this decision.
         """
-        polled = [guid for guid in self.device_ids if self.is_rest_device(guid)]
-        if not polled:
+        rest_ids = self._index().rest_ids
+        if not rest_ids:
             return False
-        for guid in polled:
+        for guid in rest_ids:
             state = data.get(guid)
             if not state:
                 return False
@@ -587,11 +635,11 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         leaves the previous answer in place, and the sensor keeps reporting the
         last known state instead of flipping to unknown.
         """
-        rest_ids = [guid for guid in self.device_ids if self.is_rest_device(guid)]
+        rest_ids = self._index().rest_ids
         if not rest_ids:
             return
         try:
-            states = await self.client.async_get_online_state(rest_ids)
+            states = await self.client.async_get_online_state(list(rest_ids))
         except RokiError as err:
             _LOGGER.debug("Online state query failed: %s", err)
             return
@@ -638,13 +686,18 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         a second while the poll briefly returned nothing.  An empty snapshot is
         held for COUNTDOWN_EMPTY_GRACE_SECONDS; if it persists, it is accepted
         and the entities go unavailable as before.
+
+        Only a snapshot that actually needs holding is rebuilt: the common case
+        (every device reported) hands the incoming dict straight through, instead
+        of copying it on every poll and every pushed frame.
         """
-        merged = dict(data or {})
-        now = time.monotonic()
+        incoming = data or {}
         previous_all = self.__dict__.get("data") or {}
         empty_since = self._state("_empty_since")
-        for guid in self.device_ids:
-            if merged.get(guid):
+        now = time.monotonic()
+        held: dict[str, dict[str, Any]] = {}
+        for guid in self._index().ids:
+            if incoming.get(guid):
                 empty_since.pop(guid, None)
                 continue
             previous = previous_all.get(guid) or {}
@@ -652,17 +705,49 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 continue
             since = empty_since.setdefault(guid, now)
             if now - since < COUNTDOWN_EMPTY_GRACE_SECONDS:
-                merged[guid] = previous
+                held[guid] = previous
             else:
                 empty_since.pop(guid, None)
+        if not held:
+            return incoming if isinstance(incoming, dict) else dict(incoming)
+        merged = dict(incoming)
+        merged.update(held)
         return merged
 
     def async_apply(self, device_id: str, properties: dict[str, Any]) -> None:
-        """Merge an optimistic state update into the coordinator data."""
-        current = dict(self.data or {})
-        merged = {**current.get(device_id, {}), **normalize_properties(properties)}
-        current[device_id] = merged
-        self.async_set_updated_data(current)
+        """Merge an optimistic state update into the coordinator data.
+
+        A frame that carries nothing new is dropped: the SSE stream and the
+        MQTT answer to every poll repeat the current snapshot, and publishing it
+        again made every entity of the appliance recompute its state for
+        identical values -- and rewrote the connectivity sensor's "last report"
+        attribute, which is what put a row in the recorder every 10 s per hood.
+
+        The drop is bounded, not permanent: an identical frame is published
+        anyway once the last publish is older than the window in which a silent
+        hood would be called offline, so the freshness attributes keep moving
+        without carrying their own update rate.
+        """
+        now = time.monotonic()
+        publishes = self._state("_last_publish")
+        current = self.__dict__.get("data") or {}
+        previous = current.get(device_id) or {}
+        normalized = normalize_properties(properties)
+        if previous and all(
+            key in previous and previous[key] == value
+            for key, value in normalized.items()
+        ):
+            last = publishes.get(device_id)
+            if (
+                last is not None
+                and now - last < self._mqtt_poll_interval * OFFLINE_AFTER_POLLS
+            ):
+                return
+        merged = {**previous, **normalized}
+        updated = dict(current)
+        updated[device_id] = merged
+        publishes[device_id] = now
+        self.async_set_updated_data(updated)
 
     def async_schedule_refresh(
         self, device_id: str | None = None, delay: float = 2.0
@@ -1029,14 +1114,11 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
     def async_start_push(self) -> None:
         if not self.enable_sse:
             return
-        if (
-            any(self.is_rest_device(guid) for guid in self.device_ids)
-            and self._sse_task is None
-        ):
+        if self._index().rest_ids and self._sse_task is None:
             self._sse_task = self.hass.async_create_background_task(
                 self._sse_loop(), f"{DOMAIN} sse"
             )
-        if self.mqtt_device_ids and self._mqtt_task is None:
+        if self._index().mqtt_ids and self._mqtt_task is None:
             self._mqtt_task = self.hass.async_create_background_task(
                 self._mqtt_loop(), f"{DOMAIN} mqtt"
             )
@@ -1082,7 +1164,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         self._sse_connected = True
 
     async def _sse_loop(self) -> None:
-        rest_ids = [guid for guid in self.device_ids if self.is_rest_device(guid)]
+        rest_ids = list(self._index().rest_ids)
         if not rest_ids:
             return
         backoff = 5
@@ -1123,9 +1205,10 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         properties = event.get("data")
         if not device_id or not isinstance(properties, dict):
             return
-        if str(device_id) not in self.device_ids:
+        guid = str(device_id)
+        if guid not in self._index().by_id:
             return
-        self.async_apply(str(device_id), properties)
+        self.async_apply(guid, properties)
 
     # -- MQTT (deviceSource == 0) ---------------------------------------
 
@@ -1143,10 +1226,10 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 mqtt = RokiMqttClient(
                     app_guid, on_message=self._handle_mqtt_message
                 )
-                topics = {topic_for(guid) for guid in self.mqtt_device_ids}
+                mqtt_ids = self._index().mqtt_ids
+                topics = {topic_for(guid) for guid in mqtt_ids}
                 topics.update(
-                    topic_for(guid, broadcast=True)
-                    for guid in self.mqtt_device_ids
+                    topic_for(guid, broadcast=True) for guid in mqtt_ids
                 )
                 # Direct replies/acks are unicast to the app guid.
                 topics.add(topic_for(app_guid))
@@ -1184,8 +1267,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     async def _async_mqtt_poll(self, mqtt: RokiMqttClient) -> None:
         """Ask every MQTT hood for its current state (command 130)."""
-        for guid in self.mqtt_device_ids:
-            payload = encode_fan_command(mqtt.app_guid, CMD_FAN_POLL)
+        payload = encode_fan_command(mqtt.app_guid, CMD_FAN_POLL)
+        for guid in self._index().mqtt_ids:
             try:
                 await mqtt.async_publish(topic_for(guid), payload)
             except RokiMqttError as err:
@@ -1197,7 +1280,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         if decoded is None:
             return
         device_id, command, properties = decoded
-        if device_id not in self.device_ids:
+        if device_id not in self._index().by_id:
             return
         properties = self._coerce_short_frame_timing(device_id, properties)
         self._last_seen[device_id] = time.time()

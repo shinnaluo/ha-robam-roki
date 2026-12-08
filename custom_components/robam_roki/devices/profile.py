@@ -169,7 +169,7 @@ class ProfileDriver(RokiDeviceDriver):
 
     # -- commands ---------------------------------------------------------
 
-    def commands(self) -> dict[str, CommandSpec]:
+    def _build_commands(self) -> dict[str, CommandSpec]:
         """Base driver commands with the profile's controls layered on top.
 
         The merge is shallow, exactly like the sensor sections: a control with
@@ -249,7 +249,7 @@ class ProfileDriver(RokiDeviceDriver):
 
     # -- sensors ----------------------------------------------------------
 
-    def sensors(self) -> list[SensorSpec]:
+    def _build_sensors(self) -> list[SensorSpec]:
         """Base specs first, profile entries layered on top."""
         specs: dict[str, SensorSpec] = {}
         order: list[str] = []
@@ -337,7 +337,7 @@ class ProfileDriver(RokiDeviceDriver):
 
     # -- binary sensors ---------------------------------------------------
 
-    def binary_sensors(self) -> list[BinarySensorSpec]:
+    def _build_binary_sensors(self) -> list[BinarySensorSpec]:
         """Base specs first, profile entries layered on top."""
         specs: dict[str, BinarySensorSpec] = {}
         order: list[str] = []

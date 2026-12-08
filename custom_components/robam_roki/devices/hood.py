@@ -65,7 +65,7 @@ class HoodDriver(RokiDeviceDriver):
             return frozenset({"timing"})
         return frozenset()
 
-    def commands(self) -> dict[str, CommandSpec]:
+    def _build_commands(self) -> dict[str, CommandSpec]:
         """Commands the hood accepts, keyed by capability.
 
         power/light write a status property, level invokes function 134 and
@@ -92,7 +92,7 @@ class HoodDriver(RokiDeviceDriver):
             ),
         }
 
-    def sensors(self) -> list[SensorSpec]:
+    def _build_sensors(self) -> list[SensorSpec]:
         """Telemetry/diagnostic sensors for range hood."""
         return [
             SensorSpec(
@@ -130,7 +130,7 @@ class HoodDriver(RokiDeviceDriver):
             )
         ]
 
-    def binary_sensors(self) -> list[BinarySensorSpec]:
+    def _build_binary_sensors(self) -> list[BinarySensorSpec]:
         """Binary diagnostic sensors for range hood."""
         return [
             BinarySensorSpec(

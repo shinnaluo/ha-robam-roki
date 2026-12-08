@@ -27,8 +27,10 @@ async def async_setup_entry(
 
     for device in coordinator.devices:
         driver = get_driver_for_device(coordinator, device)
-        for spec in driver.sensors():
-            entities.append(RokiDriverSensor(coordinator, device, spec))
+        entities.extend(
+            RokiDriverSensor(coordinator, device, spec)
+            for spec in driver.sensors()
+        )
 
     async_add_entities(entities)
 

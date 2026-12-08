@@ -251,17 +251,29 @@ def split_batch_properties(
 
 
 def normalize_properties(data: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Convert numeric strings from the IoT shadow into numbers."""
+    """Convert numeric strings from the IoT shadow into numbers.
+
+    Runs on every inbound frame, so the plain number case (the shadow often
+    sends ints already) is passed through untouched and a bare ``"12"`` is
+    converted without allocating a stripped copy first.  Exactly one leading
+    sign is accepted: ``"--5"`` used to pass the digit test and then blow up
+    inside ``int()``, so it is now kept as the raw string like any other
+    non-number.
+    """
     if not data:
         return {}
     result: dict[str, Any] = {}
     for key, value in data.items():
-        if isinstance(value, str):
-            text = value.strip()
-            if text and (text.lstrip("-").isdigit()):
-                result[key] = int(text)
-                continue
+        if not isinstance(value, str):
             result[key] = value
+            continue
+        if value.isdigit():
+            result[key] = int(value)
+            continue
+        text = value.strip()
+        signed = text[:1] == "-" and text[1:].isdigit()
+        if text.isdigit() or signed:
+            result[key] = int(text)
         else:
             result[key] = value
     return result
@@ -845,7 +857,7 @@ class RokiClient:
         entries = data.get("data")
         if not isinstance(entries, list):
             return {}
-        result: dict[str, int | None] = {guid: None for guid in device_ids}
+        result: dict[str, int | None] = dict.fromkeys(device_ids)
         for entry in entries:
             if not isinstance(entry, Mapping) or not entry.get("deviceId"):
                 continue

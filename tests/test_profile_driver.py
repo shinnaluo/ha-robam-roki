@@ -779,3 +779,69 @@ def textwrap_dedent(text: str) -> str:
     import textwrap
 
     return textwrap.dedent(text).strip() + "\n"
+
+
+# -- spec table memo -----------------------------------------------------
+
+
+def test_the_spec_tables_are_built_once_per_driver() -> None:
+    # Every platform asks the same driver for its table while entities are
+    # created; rebuilding it each time re-merged the profile and re-converted
+    # the enums, and re-logged every bad row once per platform.
+    profile = _full(sensors={"a": {"keys": ["a"]}, "b": {"keys": ["b"]}})
+    driver = _driver_for(_device(), profile)
+
+    first = driver.sensors()
+    second = driver.sensors()
+    assert second == first
+    # A copy of the table is handed out, so the specs themselves are shared.
+    assert second[0] is first[0]
+
+    # Annotating that copy cannot change what the next platform sees.
+    second.append(_new_spec("c"))
+    assert [spec.key for spec in driver.sensors()] == ["a", "b"]
+
+
+def test_the_memo_covers_sensors_binary_sensors_and_commands() -> None:
+    profile = _full(
+        sensors={"a": {"keys": ["a"]}},
+        binary_sensors={"b": {"keys": ["b"]}},
+        controls={"c": {"kind": "mqtt", "command": 200, "body_hex": "01"}},
+    )
+    driver = _driver_for(_device(), profile)
+
+    assert driver.sensors()[0] is driver.sensors()[0]
+    assert driver.binary_sensors()[0] is driver.binary_sensors()[0]
+    assert driver.commands()["c"] is driver.commands()["c"]
+    assert driver.capabilities == frozenset({"c"})
+
+
+def test_a_broken_row_is_warned_about_once(caplog: Any) -> None:
+    profile = _full(controls={"broken": {"kind": "property"}})
+    driver = _driver_for(_device(), profile)
+    with caplog.at_level(logging.WARNING):
+        first = driver.commands()
+        second = driver.commands()
+    assert first == second == {}
+    skipped = [
+        record
+        for record in caplog.records
+        if "control skipped" in record.getMessage()
+    ]
+    assert len(skipped) == 1
+
+
+def test_a_profile_edit_after_the_first_call_needs_a_new_driver() -> None:
+    # The cache lives as long as the driver, and the driver lives as long as
+    # the loaded profile list.  Editing a profile in place is therefore only
+    # visible to a driver built afterwards -- which is how a reload (learn,
+    # promote, or a YAML edit) works: it replaces the list, not the objects.
+    profile = _full(sensors={"a": {"keys": ["a"]}})
+    driver = _driver_for(_device(), profile)
+    assert [spec.key for spec in driver.sensors()] == ["a"]
+
+    profile.sensors["b"] = {"keys": ["b"]}
+    assert [spec.key for spec in driver.sensors()] == ["a"]
+
+    rebuilt = _driver_for(_device(), profile)
+    assert [spec.key for spec in rebuilt.sensors()] == ["a", "b"]

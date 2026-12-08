@@ -46,9 +46,12 @@ class RokiEntity(CoordinatorEntity[RokiCoordinator]):
 
     def prop(self, *keys: str, default: Any = None) -> Any:
         """Read the first matching property (read API uses camelCase)."""
+        # Bound once: each access re-reads coordinator.data, and this runs for
+        # every entity on every state write.
+        props = self.properties
         for key in keys:
-            if key in self.properties:
-                return self.properties[key]
+            if key in props:
+                return props[key]
         return default
 
     def prop_int(self, *keys: str, default: int = 0) -> int:

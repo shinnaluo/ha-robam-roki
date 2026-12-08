@@ -93,8 +93,9 @@ def _table(header: list[str], rows: list[list[str]]) -> list[str]:
         "| " + " | ".join(header) + " |",
         "| " + " | ".join(":---" for _ in header) + " |",
     ]
-    for row in rows:
-        lines.append("| " + " | ".join(_cell(value) for value in row) + " |")
+    lines.extend(
+        "| " + " | ".join(_cell(value) for value in row) + " |" for row in rows
+    )
     return lines
 
 

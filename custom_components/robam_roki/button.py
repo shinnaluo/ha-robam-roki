@@ -93,8 +93,10 @@ async def async_setup_entry(
     entities: list[ButtonEntity] = []
     for device in coordinator.devices:
         driver = get_driver_for_device(coordinator, device)
-        for key in pressable_capabilities(driver, coordinator):
-            entities.append(RokiControlButton(coordinator, device, key))
+        entities.extend(
+            RokiControlButton(coordinator, device, key)
+            for key in pressable_capabilities(driver, coordinator)
+        )
     async_add_entities(entities)
 
 

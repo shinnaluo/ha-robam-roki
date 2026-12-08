@@ -149,6 +149,29 @@ class RokiDeviceDriver:
         except (TypeError, ValueError):
             return default
 
+    def _memo_specs(self, cache_name: str, build: Callable[[], Any]) -> Any:
+        """Build a spec table once per driver instance and hand out a copy.
+
+        Every platform asks its driver for the same tables while entities are
+        created -- sensor, binary_sensor and button each call once, fan/light/
+        number/select ask for the command table -- and a ProfileDriver rebuilt
+        the whole set from scratch every time (base merge, enum conversion,
+        ``dataclasses.replace``).  Worse, a broken profile row re-logged its
+        warning once per platform.  The answer is fixed for the life of the
+        instance (``get_driver_for_device`` caches one per device next to the
+        profile list it was built from), so it is built on first use.
+
+        The copy is shallow and only protects the cache: a caller may reorder
+        or annotate its own list without changing what the next platform sees.
+        """
+        cached = self.__dict__.get(cache_name)
+        if cached is None:
+            cached = build()
+            setattr(self, cache_name, cached)
+        if isinstance(cached, dict):
+            return dict(cached)
+        return list(cached)
+
     def commands(self) -> dict[str, CommandSpec]:
         """Commands this appliance accepts, keyed by capability name.
 
@@ -156,6 +179,10 @@ class RokiDeviceDriver:
         cloud transports, and what a single device can do depends on the
         device, not just on its category (see HoodDriver).
         """
+        return self._memo_specs("_command_specs", self._build_commands)
+
+    def _build_commands(self) -> dict[str, CommandSpec]:
+        """The command table, built once by :meth:`commands`."""
         return {}
 
     def unsupported_capabilities(self) -> frozenset[str]:
@@ -198,10 +225,18 @@ class RokiDeviceDriver:
 
     def sensors(self) -> list[SensorSpec]:
         """Return sensor specifications for this device category."""
+        return self._memo_specs("_sensor_specs", self._build_sensors)
+
+    def _build_sensors(self) -> list[SensorSpec]:
+        """The sensor table, built once by :meth:`sensors`."""
         return []
 
     def binary_sensors(self) -> list[BinarySensorSpec]:
         """Return binary sensor specifications for this device category."""
+        return self._memo_specs("_binary_sensor_specs", self._build_binary_sensors)
+
+    def _build_binary_sensors(self) -> list[BinarySensorSpec]:
+        """The binary sensor table, built once by :meth:`binary_sensors`."""
         return []
 
 
@@ -219,6 +254,18 @@ def allowed_capabilities(
     if not callable(available):
         return frozenset(driver.capabilities)
     return available(allow_unverified=allowed)
+
+
+def platform_allows(
+    required: frozenset[str], driver: RokiDeviceDriver, coordinator: Any
+) -> bool:
+    """Whether a device offers every capability the platform needs.
+
+    One place for the subset test the fan/light/number/select platforms each
+    wrote out by hand: the driver answers what the device can do, the
+    coordinator decides whether unverified controls count towards it.
+    """
+    return required <= allowed_capabilities(driver, coordinator)
 
 
 def experimental_attributes(

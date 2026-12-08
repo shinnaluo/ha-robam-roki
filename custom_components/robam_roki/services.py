@@ -384,8 +384,7 @@ def _notify_success(
             "python tools/roki_cli.py collect --device <guid> --mark <标签> "
             "再 draft <bundle>。"
         )
-    for warning in result.warnings:
-        lines.append(f"  警告：{warning}")
+    lines.extend(f"  警告：{warning}" for warning in result.warnings)
     lines.extend(
         [
             "",

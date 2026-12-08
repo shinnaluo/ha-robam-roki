@@ -49,10 +49,25 @@ def _module(name: str) -> types.ModuleType:
     return module
 
 
+def _ensure(name: str) -> types.ModuleType:
+    """The module of that name, or a fresh empty one.
+
+    Tests/conftest.py installs a wider Home Assistant stub tree at import
+    time.  Creating a replacement here replaced that tree wholesale, which
+    stripped names other test modules import later (ConfigEntryNotReady)
+    and made a subset run fail depending on import order; filling in an
+    existing module keeps both harnesses working.
+    """
+    module = sys.modules.get(name)
+    if module is None:
+        module = _module(name)
+    return module
+
+
 def _install_stubs() -> None:
     """Stub the Home Assistant symbols coordinator.py imports at module level."""
-    ha = _module("homeassistant")
-    config_entries = _module("homeassistant.config_entries")
+    ha = _ensure("homeassistant")
+    config_entries = _ensure("homeassistant.config_entries")
 
     class ConfigEntry:
         pass
@@ -60,11 +75,11 @@ def _install_stubs() -> None:
     config_entries.ConfigEntry = ConfigEntry
     ha.config_entries = config_entries
 
-    core = _module("homeassistant.core")
+    core = _ensure("homeassistant.core")
     core.HomeAssistant = _Stub("HomeAssistant")
     ha.core = core
 
-    exceptions = _module("homeassistant.exceptions")
+    exceptions = _ensure("homeassistant.exceptions")
 
     class ConfigEntryAuthFailed(Exception):
         pass
@@ -79,8 +94,8 @@ def _install_stubs() -> None:
     exceptions.HomeAssistantError = HomeAssistantError
     ha.exceptions = exceptions
 
-    helpers = _module("homeassistant.helpers")
-    update_coordinator = _module("homeassistant.helpers.update_coordinator")
+    helpers = _ensure("homeassistant.helpers")
+    update_coordinator = _ensure("homeassistant.helpers.update_coordinator")
 
     class DataUpdateCoordinator:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -186,6 +201,7 @@ def _make_coordinator(devices: list[dict[str, Any]], scan_interval: int = 30) ->
     instance.devices = devices
     instance.update_interval = __import__("datetime").timedelta(seconds=scan_interval)
     instance._last_seen = {}
+    instance._last_publish = {}
     instance._cloud_online = {}
     instance._mqtt_connected = False
     instance.hass = _FakeHass()
@@ -760,3 +776,123 @@ def test_the_stretch_has_a_ceiling():
     assert instance.update_interval == datetime.timedelta(
         seconds=const.IDLE_POLL_MAX_SECONDS
     )
+
+
+# -- device index -------------------------------------------------------
+
+
+def test_the_index_answers_every_lookup_without_walking_the_devices():
+    instance = _make_coordinator([MQTT_DEVICE, REST_DEVICE])
+    assert instance.device_ids == [MQTT_GUID, REST_GUID]
+    assert instance.mqtt_device_ids == [MQTT_GUID]
+    assert instance.is_rest_device(REST_GUID) is True
+    assert instance.is_rest_device(MQTT_GUID) is False
+    assert instance.is_rest_device("R0000unknown00000") is False
+    assert instance.device_info_for(REST_GUID) is REST_DEVICE
+    # An unknown guid still has to show up as itself, never as a real device.
+    assert instance.device_info_for("R0000unknown00000") == {
+        "guid": "R0000unknown00000",
+        "name": "R0000unknown00000",
+    }
+
+
+def test_the_index_is_built_once_per_device_list():
+    instance = _make_coordinator([MQTT_DEVICE, REST_DEVICE])
+    index = instance._index()
+    # Reading through the public API must not build a second index.
+    assert instance.device_ids == [MQTT_GUID, REST_GUID]
+    assert instance.mqtt_device_ids == [MQTT_GUID]
+    assert instance.is_rest_device(REST_GUID) is True
+    assert instance.device_info_for(MQTT_GUID) is MQTT_DEVICE
+    assert instance._index() is index
+
+
+def test_replacing_the_device_list_rebuilds_the_index():
+    # A rescan swaps the list in; the cached index must not outlive it.
+    instance = _make_coordinator([MQTT_DEVICE])
+    first = instance._index()
+    assert instance.mqtt_device_ids == [MQTT_GUID]
+    instance.devices = [REST_DEVICE]
+    assert instance._index() is not first
+    assert instance.mqtt_device_ids == []
+    assert instance.is_rest_device(REST_GUID) is True
+    assert instance.device_info_for(MQTT_GUID)["name"] == MQTT_GUID
+
+
+# -- publishing only real changes --------------------------------------
+
+
+def test_a_healthy_snapshot_is_passed_through_without_a_copy():
+    instance = _make_coordinator([REST_DEVICE])
+    instance.data = {REST_GUID: {"level": 2}}
+    snapshot = {REST_GUID: {"level": 2}}
+    assert instance._debounce_empty_snapshots(snapshot) is snapshot
+
+
+def test_an_empty_snapshot_is_still_held_during_the_grace_window():
+    instance = _make_coordinator([REST_DEVICE])
+    instance.data = {REST_GUID: {"level": 2}}
+    held = instance._debounce_empty_snapshots({REST_GUID: {}})
+    assert held == {REST_GUID: {"level": 2}}
+
+
+def test_an_empty_snapshot_that_persists_is_accepted():
+    instance = _make_coordinator([REST_DEVICE])
+    instance.data = {REST_GUID: {"level": 2}}
+    instance._empty_since = {
+        REST_GUID: time.monotonic() - (const.COUNTDOWN_EMPTY_GRACE_SECONDS + 1)
+    }
+    assert instance._debounce_empty_snapshots({REST_GUID: {}}) == {REST_GUID: {}}
+    assert REST_GUID not in instance._empty_since
+
+
+def test_a_frame_that_repeats_the_state_is_not_published_again():
+    instance = _make_coordinator([REST_DEVICE])
+    data = {REST_GUID: {"level": 2, "working_status": 1}}
+    instance.data = data
+    instance._last_publish[REST_GUID] = time.monotonic()
+    # The SSE stream and the 10 s MQTT poll both repeat the current snapshot;
+    # normalisation makes "2" and 2 the same value.
+    instance.async_apply(REST_GUID, {"level": "2", "working_status": "1"})
+    assert instance.data is data
+
+
+def test_a_repeated_frame_is_still_published_once_the_window_passes():
+    # Dropping identical frames must not freeze the connectivity sensor's
+    # "last report" attribute: once the silence window has passed, the repeated
+    # frame is published and the attribute moves again.
+    instance = _make_coordinator([REST_DEVICE])
+    instance.data = {REST_GUID: {"level": 2}}
+    window = instance._mqtt_poll_interval * const.OFFLINE_AFTER_POLLS
+    instance._last_publish[REST_GUID] = time.monotonic() - (window + 1)
+
+    instance.async_apply(REST_GUID, {"level": 2})
+    assert instance.data[REST_GUID] == {"level": 2}
+    assert instance._last_publish[REST_GUID] > time.monotonic() - 1
+
+
+def test_a_frame_with_a_new_key_is_published_even_when_it_is_none():
+    instance = _make_coordinator([REST_DEVICE])
+    data = {REST_GUID: {"level": 2}}
+    instance.data = data
+    # A property that appears with a null value is news: prop() decides by
+    # membership, not by truthiness.
+    instance.async_apply(REST_GUID, {"timing": None})
+    assert instance.data is not data
+    assert "timing" in instance.data[REST_GUID]
+
+
+def test_a_frame_with_a_changed_value_is_published():
+    instance = _make_coordinator([REST_DEVICE])
+    data = {REST_GUID: {"level": 2}}
+    instance.data = data
+    instance.async_apply(REST_GUID, {"level": 3})
+    assert instance.data is not data
+    assert instance.data[REST_GUID] == {"level": 3}
+
+
+def test_a_first_frame_for_an_unknown_device_is_published():
+    instance = _make_coordinator([REST_DEVICE])
+    instance.data = {}
+    instance.async_apply(REST_GUID, {"level": 2})
+    assert instance.data == {REST_GUID: {"level": 2}}
