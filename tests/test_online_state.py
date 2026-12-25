@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import datetime
 import importlib.util
+import logging
 import sys
 import time
 import types
@@ -1019,3 +1020,56 @@ def test_async_start_push_dials_the_configured_broker(
 
     assert dialled, "the MQTT loop never built a client"
     assert dialled[0].dialled == expected
+
+
+def test_the_local_broker_is_announced_once_however_often_the_loop_retries(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The "which broker" line belongs to setup, not to every attempt.
+
+    A local broker that is simply not listening gets the loop's backoff, and at
+    the capped delay that means an attempt every two minutes for as long as the
+    outage lasts.  Logging the endpoint from inside the loop repeated the same
+    sentence on every one of them, while the actual news -- the broker is down,
+    the hood is not -- is the one line the retry never prints.
+    """
+    instance = _make_coordinator(
+        [MQTT_DEVICE], options={const.CONF_MQTT_HOST: "192.168.1.10"}
+    )
+    dialled: list[_DialingMqtt] = []
+
+    def _factory(app_guid: str, *, host: str, port: int, on_message=None):
+        client = _DialingMqtt(app_guid, host=host, port=port)
+        dialled.append(client)
+        return client
+
+    real_sleep = asyncio.sleep
+
+    async def _no_wait(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _no_wait)
+    monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
+
+    async def _scenario() -> None:
+        task = asyncio.create_task(instance._mqtt_loop())
+        for _ in range(500):
+            await real_sleep(0)
+            if len(dialled) >= 3:
+                break
+        instance._stopping = True
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(_scenario())
+
+    announcements = [
+        record
+        for record in caplog.records
+        if "instead of the vendor broker" in record.getMessage()
+    ]
+    assert len(dialled) >= 3, "the loop did not retry"
+    assert len(announcements) == 1
+    assert "192.168.1.10" in announcements[0].getMessage()

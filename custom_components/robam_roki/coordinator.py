@@ -1222,6 +1222,16 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     async def _mqtt_loop(self) -> None:
         backoff = 5
+        # Resolved once, not once per attempt: an options change reloads the
+        # entry (see _async_entry_updated), so the endpoint cannot move under
+        # this loop -- and a broker that is merely unreachable must not print
+        # this on every reconnect, which at the capped backoff means the same
+        # line every two minutes for as long as the outage lasts.
+        host, port = mqtt_endpoint(getattr(self.entry, "options", None) or {})
+        if (host, port) != (DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT):
+            _LOGGER.info(
+                "ROKI MQTT dials %s:%s instead of the vendor broker", host, port
+            )
         while not self._stopping:
             mqtt: RokiMqttClient | None = None
             try:
@@ -1231,15 +1241,6 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 if not self.client.user_id:
                     await self.client.async_get_user()
 
-                host, port = mqtt_endpoint(
-                    getattr(self.entry, "options", None) or {}
-                )
-                if (host, port) != (DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT):
-                    _LOGGER.info(
-                        "ROKI MQTT dials %s:%s instead of the vendor broker",
-                        host,
-                        port,
-                    )
                 mqtt = RokiMqttClient(
                     app_guid,
                     host=host,
