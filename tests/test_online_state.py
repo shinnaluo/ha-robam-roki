@@ -1113,6 +1113,40 @@ def test_async_start_push_dials_the_configured_broker(
     assert dialled[0].dialled == expected
 
 
+def test_the_polling_summary_counts_only_the_devices_the_interval_asks_about():
+    """Diagnostics must not claim a batch poll that never happens.
+
+    The summary is how "why is the REST half quiet" gets answered from a dump.
+    Counting against an empty snapshot reported every push-fed hood as a
+    pending seed poll, so a fleet that is entirely MQTT came back with
+    ``mode: batch`` and a polled count above zero while the interval in fact
+    sent nothing to the cloud.
+    """
+    instance = _make_coordinator([MQTT_DEVICE])
+    instance.client.supports_batch = True
+
+    unseeded = instance.polling_summary()
+    assert unseeded["polled_devices"] == 1
+    assert unseeded["mode"] == "single"
+
+    instance.data = {MQTT_GUID: {"power": 1}}
+    seeded = instance.polling_summary()
+    assert seeded["polled_devices"] == 0
+    assert seeded["mode"].startswith("none")
+    assert seeded["supports_batch"] is True
+
+
+def test_the_polling_summary_reports_a_batch_only_while_it_is_used():
+    instance = _make_coordinator([REST_DEVICE, {**REST_DEVICE, "guid": "R9700extra00000"}])
+    instance.client.supports_batch = True
+    assert instance.polling_summary()["mode"] == "batch"
+
+    instance._batch_unsupported = True
+    latched = instance.polling_summary()
+    assert latched["mode"].startswith("per-device")
+    assert latched["batch_unsupported"] is True
+
+
 def test_the_local_broker_is_announced_once_however_often_the_loop_retries(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

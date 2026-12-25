@@ -387,8 +387,18 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         """
         latched = bool(self.__dict__.get("_batch_unsupported"))
         supports = getattr(self.client, "supports_batch", False) is True
-        polled = sum(1 for guid in self.device_ids if self._should_poll(guid, {}))
-        if not supports:
+        # Against the live snapshot, not an empty one: a hood that already
+        # pushed its state is not polled on this interval, and an empty
+        # ``known`` made every MQTT hood look like a pending seed poll -- so a
+        # push-only fleet reported ``mode: batch`` while the interval asked the
+        # cloud about nothing at all.
+        known = self.__dict__.get("data") or {}
+        polled = sum(1 for guid in self.device_ids if self._should_poll(guid, known))
+        if not polled:
+            # Every device is fed by push: the interval has nothing to do, and
+            # naming a batch mode here would be an outright false statement.
+            mode = "none (push only)"
+        elif not supports:
             mode = "per-device"
         elif latched:
             mode = "per-device (batch refused, latched)"
