@@ -650,21 +650,24 @@ class RokiClient:
         # turned the second acquisition into a permanent hang.
         if not self.user_id:
             try:
-                await self.async_get_user(_ensure=False)
+                await self.async_get_user(_ensure=False, _retry=False)
             except RokiError:
                 _LOGGER.debug("Could not fetch user profile after login", exc_info=True)
-        await self.async_bind_app_guid(_ensure=False)
+        await self.async_bind_app_guid(_ensure=False, _retry=False)
 
         return dict(data)
 
-    async def async_get_user(self, *, _ensure: bool = True) -> dict[str, Any]:
+    async def async_get_user(
+        self, *, _ensure: bool = True, _retry: bool = True
+    ) -> dict[str, Any]:
         """Fetch the logged in user (``getOauth`` + ``getUser2``).
 
-        ``_ensure=False`` is used from inside :meth:`async_login`, which may
-        already hold the re-login lock; it must not try to acquire it again.
+        ``_ensure=False`` and ``_retry=False`` are used from inside
+        :meth:`async_login`, which already holds the re-login lock: neither a
+        second token check nor the 401 retry may try to acquire it again.
         """
         payload = await self._request(
-            "GET", "/rest/ums/api/user/get/oauth", _ensure=_ensure
+            "GET", "/rest/ums/api/user/get/oauth", _ensure=_ensure, _retry=_retry
         )
         data = self._check(payload)
         user = data.get("user") if isinstance(data.get("user"), Mapping) else data
@@ -679,6 +682,7 @@ class RokiClient:
                 "/rest/ums/api/user/get",
                 body={"userId": self.user_id},
                 _ensure=_ensure,
+                _retry=_retry,
             )
             detail_data = self._check(detail)
             if isinstance(detail_data.get("user"), Mapping):
@@ -734,7 +738,9 @@ class RokiClient:
             )
         return self.app_guid
 
-    async def async_bind_app_guid(self, *, _ensure: bool = True) -> None:
+    async def async_bind_app_guid(
+        self, *, _ensure: bool = True, _retry: bool = True
+    ) -> None:
         """Associate this app instance with the account.
 
         The Android client posts ``{appGuid, userId}`` to
@@ -757,6 +763,7 @@ class RokiClient:
                 "/rest/api/app/user/bind",
                 body={"appGuid": guid, "userId": self.user_id},
                 _ensure=_ensure,
+                _retry=_retry,
             )
         except RokiError:
             _LOGGER.debug("bindAppGuidAndUser failed", exc_info=True)

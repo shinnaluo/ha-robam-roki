@@ -149,6 +149,33 @@ def test_a_second_ensure_does_not_log_in_again() -> None:
     _run(scenario)
 
 
+class _ProfileRefusesSession(_Session):
+    """Answers the profile call with 401, the way a half-valid token does."""
+
+    def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+        if str(url).split("?")[0].endswith("/user/get/oauth"):
+            self.calls.append("user/get/oauth")
+            return _Response({"rc": 401, "msg": "token revoked"}, status=401)
+        return super().request(method, url, **kwargs)
+
+
+def test_a_refused_call_inside_login_does_not_wait_on_its_own_lock() -> None:
+    """``_request`` retries a 401 by logging in under the lock.
+
+    A call made *during* that login keeps the retry flag, so a 401 there asked
+    for the lock its own task already held -- another permanent hang, on a path
+    the ``_ensure=False`` fix never covered: the token is issued, but the cloud
+    still refuses the profile call.
+    """
+
+    async def scenario() -> None:
+        client = _client(_ProfileRefusesSession())
+        with pytest.raises(api.RokiAuthError):
+            await client.async_get_user()
+
+    _run(scenario)
+
+
 def test_login_still_binds_the_app_instance() -> None:
     """The lock fix must not skip the bind call that routes the pushes."""
 
