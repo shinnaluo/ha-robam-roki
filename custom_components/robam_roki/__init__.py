@@ -15,6 +15,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import RokiAuthError, RokiClient, RokiError, hash_password
+from .startup import async_open_account, cold_start, session_update
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_APP_GUID,
@@ -136,21 +137,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: RokiConfigEntry) -> bool
     )
 
     try:
-        if not client.token_valid:
-            await client.async_login()
-        if not client.user_id:
-            await client.async_get_user()
-        if not client.app_guid:
-            await client.async_get_app_guid()
+        opened = await async_open_account(client, entry.data)
     except RokiAuthError as err:
         raise ConfigEntryAuthFailed(str(err)) from err
     except RokiError as err:
+        # No cache to fall back to: nothing about this entry works without the
+        # cloud, so let Home Assistant retry instead of publishing half an
+        # integration.
         raise ConfigEntryNotReady(str(err)) from err
 
-    _store_session(hass, entry, client)
+    if opened.offline:
+        cached = cold_start(entry.data)
+        cached_devices = len(cached.devices) if cached else 0
+        _LOGGER.warning(
+            "ROKI cloud is unreachable (%s); starting from the cached account "
+            "(%d device(s), app_guid on file). The MQTT data plane keeps "
+            "working, REST polls resume by themselves once the cloud answers",
+            opened.reason,
+            cached_devices,
+        )
+    else:
+        data = session_update(entry.data, client, opened)
+        if data is not None:
+            hass.config_entries.async_update_entry(entry, data=data)
 
     devices: list[dict[str, Any]] = list(entry.data.get(CONF_DEVICES) or [])
-    if not devices:
+    if not devices and not opened.offline:
         try:
             devices = [
                 _device_to_dict(device)
@@ -174,6 +186,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RokiConfigEntry) -> bool
         devices,
         scan_interval=int(options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)),
         enable_sse=bool(options.get(CONF_ENABLE_SSE, DEFAULT_ENABLE_SSE)),
+        cold_start_offline=opened.offline,
     )
 
     coordinator.profiles = await hass.async_add_executor_job(_load_profiles, hass)
@@ -295,25 +308,6 @@ def _migrate_stored_password(hass: HomeAssistant, entry: ConfigEntry) -> None:
         data[CONF_PASSWORD_HASH] = hash_password(str(plain))
     hass.config_entries.async_update_entry(entry, data=data)
     _LOGGER.debug("Migrated the stored password to its login digest")
-
-
-def _store_session(hass: HomeAssistant, entry: ConfigEntry, client: RokiClient) -> None:
-    data = {
-        **entry.data,
-        CONF_ACCESS_TOKEN: client.access_token,
-        CONF_TOKEN_TYPE: client.token_type,
-        CONF_REFRESH_TOKEN: client.refresh_token,
-        CONF_TOKEN_EXPIRES_AT: client.expires_at,
-        CONF_USER_ID: client.user_id,
-        CONF_DEVICE_TOKEN: client.device_token,
-        CONF_APP_GUID: (
-            client.app_guid
-            if not getattr(client, "app_guid_is_local", False)
-            else entry.data.get(CONF_APP_GUID)
-        ),
-    }
-    if data != dict(entry.data):
-        hass.config_entries.async_update_entry(entry, data=data)
 
 
 def _device_to_dict(device: dict[str, Any]) -> dict[str, Any]:

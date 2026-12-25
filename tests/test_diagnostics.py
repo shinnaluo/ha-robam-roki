@@ -134,6 +134,34 @@ async def test_diagnostics_reports_which_broker_the_mqtt_plane_dials():
 
 
 @pytest.mark.asyncio
+async def test_diagnostics_says_when_the_entry_started_without_the_cloud():
+    """A cold start leaves the REST half quiet on purpose; the dump must show
+    that instead of looking like a broken poll."""
+    hass = MagicMock()
+    coordinator = MagicMock()
+    coordinator._sse_connected = False
+    coordinator._mqtt_connected = True
+    coordinator.enable_sse = False
+    coordinator.devices = []
+    coordinator.data = {}
+
+    entry = MagicMock()
+    entry.title = "13800000000"
+    entry.data = {}
+    entry.options = {}
+    entry.runtime_data = MagicMock()
+    entry.runtime_data.coordinator = coordinator
+
+    coordinator.cold_start_offline = False
+    online = await async_get_config_entry_diagnostics(hass, entry)
+    assert online["coordinator"]["cold_start_offline"] is False
+
+    coordinator.cold_start_offline = True
+    offline = await async_get_config_entry_diagnostics(hass, entry)
+    assert offline["coordinator"]["cold_start_offline"] is True
+
+
+@pytest.mark.asyncio
 async def test_device_diagnostics():
     hass = MagicMock()
     coordinator = MagicMock()

@@ -92,6 +92,11 @@ async def async_get_config_entry_diagnostics(
             "mqtt_endpoint": {"host": mqtt_host, "port": mqtt_port},
             "mqtt_local_override": (mqtt_host, mqtt_port)
             != (DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT),
+            # Set when the entry started from the cached account because the
+            # cloud was unreachable: the answer to "why is the REST poll quiet".
+            "cold_start_offline": bool(
+                getattr(coordinator, "cold_start_offline", False)
+            ),
             "polling": _polling_summary(coordinator),
             "data": sanitized_coordinator_data,
         },

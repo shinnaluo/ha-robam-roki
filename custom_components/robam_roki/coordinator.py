@@ -250,6 +250,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         *,
         scan_interval: int = DEFAULT_SCAN_INTERVAL,
         enable_sse: bool = True,
+        cold_start_offline: bool = False,
     ) -> None:
         super().__init__(
             hass,
@@ -265,6 +266,10 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         self.client = client
         self.devices = devices
         self.enable_sse = enable_sse
+        # True when the entry started from the cached account because the
+        # cloud was unreachable.  Only the REST half is affected; it retries
+        # the login on every poll, so the flag is informational.
+        self.cold_start_offline = cold_start_offline
 
         self._sse_task: asyncio.Task[None] | None = None
         self._sse_connected = False
