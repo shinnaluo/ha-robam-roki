@@ -176,6 +176,32 @@ def test_a_refused_call_inside_login_does_not_wait_on_its_own_lock() -> None:
     _run(scenario)
 
 
+class _BindRefusesSession(_Session):
+    """Answers the app-guid bind with 401, like a token without that scope."""
+
+    def request(self, method: str, url: str, **kwargs: Any) -> _Response:
+        if str(url).split("?")[0].endswith("/api/app/user/bind"):
+            self.calls.append("bind")
+            return _Response({"rc": 401, "msg": "no scope"}, status=401)
+        return super().request(method, url, **kwargs)
+
+
+def test_a_refused_bind_does_not_wait_on_the_login_lock() -> None:
+    """The bind is the other call login makes while holding the re-login lock.
+
+    It already swallows its own failure -- pushes simply will not be routed --
+    but only once the failure arrives.  With the retry flag left on, the 401
+    asked for the lock it was running under and the login never returned.
+    """
+
+    async def scenario() -> None:
+        client = _client(_BindRefusesSession())
+        await client.async_ensure_token()
+        assert client.access_token == "tok"
+
+    _run(scenario)
+
+
 def test_login_still_binds_the_app_instance() -> None:
     """The lock fix must not skip the bind call that routes the pushes."""
 
