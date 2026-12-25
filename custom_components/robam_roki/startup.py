@@ -74,7 +74,14 @@ def cold_start(data: Mapping[str, Any]) -> ColdStart | None:
 async def async_open_account(
     client: RokiClient, data: Mapping[str, Any]
 ) -> Opened:
-    """Log in if needed, then report whether the cloud was reachable.
+    """Renew the session if needed, then report whether the cloud was reachable.
+
+    ``async_ensure_token`` is deliberate rather than ``async_login``: it spends
+    the refresh grant before the password, which keeps the stored digest cold
+    and lets a session survive a password change on the account (see the note
+    on that method).  Calling the password grant from here made every restart
+    with an expired token a password login, and turned a changed password into
+    a re-auth even though the refresh token still worked.
 
     A refused login is a different problem from an unreachable one: the first
     needs the user (``RokiAuthError``, which becomes the re-auth flow), the
@@ -83,7 +90,7 @@ async def async_open_account(
     """
     try:
         if not client.token_valid:
-            await client.async_login()
+            await client.async_ensure_token()
         if not client.user_id:
             await client.async_get_user()
         if not client.app_guid:

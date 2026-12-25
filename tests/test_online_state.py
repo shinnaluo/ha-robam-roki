@@ -460,6 +460,7 @@ class _PollClient:
     token_type = None
     expires_at = None
     app_guid = None
+    refresh_token = None
 
     def __init__(self, properties: dict[str, dict[str, Any]] | None = None) -> None:
         self.properties = properties or {}
@@ -526,6 +527,54 @@ def test_a_refreshed_session_is_still_written():
 
     assert len(writes) == 1
     assert writes[0][const.CONF_ACCESS_TOKEN] == "fresh"
+
+
+def test_a_rotated_refresh_token_is_written_back():
+    """A new refresh token has to land in the entry, or the grant is lost.
+
+    A refresh grant may hand back a fresh refresh token and retire the one it
+    was given.  Keeping only the access token leaves the entry holding a dead
+    grant, so the next start spends the password -- and a password changed
+    since then forces a re-auth the rotated grant had made unnecessary.
+    """
+    instance = _poll_coordinator([REST_DEVICE], {REST_GUID: {"power": 1}})
+    instance.entry.data = {
+        const.CONF_ACCESS_TOKEN: "old",
+        const.CONF_REFRESH_TOKEN: "cached-refresh",
+    }
+    instance.client.access_token = "fresh"
+    instance.client.refresh_token = "rotated-refresh"
+    writes: list[dict[str, Any]] = []
+    instance.hass.config_entries = types.SimpleNamespace(
+        async_update_entry=lambda entry, data: writes.append(data)
+    )
+
+    asyncio.run(instance._async_update_data())
+
+    assert len(writes) == 1
+    assert writes[0][const.CONF_REFRESH_TOKEN] == "rotated-refresh"
+
+
+def test_an_absent_refresh_token_never_erases_the_cached_one():
+    # A refresh answer without a new grant leaves the client without one; the
+    # cached token is still the only way in after the next restart.
+    instance = _poll_coordinator([REST_DEVICE], {REST_GUID: {"power": 1}})
+    instance.entry.data = {
+        const.CONF_ACCESS_TOKEN: "old",
+        const.CONF_REFRESH_TOKEN: "cached-refresh",
+    }
+    instance.client.access_token = "fresh"
+    instance.client.refresh_token = None
+    writes: list[dict[str, Any]] = []
+    instance.hass.config_entries = types.SimpleNamespace(
+        async_update_entry=lambda entry, data: writes.append(data)
+    )
+
+    asyncio.run(instance._async_update_data())
+
+    assert len(writes) == 1
+    # The write carries the whole entry, so "not overwritten" is what to check.
+    assert writes[0][const.CONF_REFRESH_TOKEN] == "cached-refresh"
 
 
 def test_a_pushed_hood_is_not_polled_over_rest():

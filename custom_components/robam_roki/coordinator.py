@@ -38,6 +38,7 @@ from .const import (
     CONF_ALLOW_UNVERIFIED_CONTROLS,
     CONF_APP_GUID,
     CONF_COUNTDOWN_AUTO_OFF,
+    CONF_REFRESH_TOKEN,
     CONF_TOKEN_EXPIRES_AT,
     CONF_TOKEN_TYPE,
     COUNTDOWN_COMMAND_GRACE_SECONDS,
@@ -682,6 +683,18 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             and self.entry.data.get(CONF_APP_GUID) != self.client.app_guid
         ):
             updates[CONF_APP_GUID] = self.client.app_guid
+        if (
+            self.client.refresh_token
+            and self.entry.data.get(CONF_REFRESH_TOKEN)
+            != self.client.refresh_token
+        ):
+            # A refresh grant may hand back a new refresh token and retire
+            # the one it was given.  Keeping only the access token would
+            # leave the entry with a dead grant after the next restart, so
+            # the next start would have to spend the password instead --
+            # and a password changed since then would force a re-auth that
+            # the rotated grant made unnecessary.
+            updates[CONF_REFRESH_TOKEN] = self.client.refresh_token
         if updates:
             self.hass.config_entries.async_update_entry(
                 self.entry, data={**self.entry.data, **updates}

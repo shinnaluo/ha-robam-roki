@@ -88,11 +88,33 @@ class _Client:
         self.refresh_token: str | None = "cached-refresh"
         self.expires_at: float = 0.0
         self.device_token: str = "devtoken"
+        #: Set to model an account whose refresh grant is dead (or never got
+        #: one) and whose password grant answers as configured by ``error``.
+        self.refresh_refused = False
+        self.rotated_refresh: str | None = None
+        self.password_error: Exception | None = None
 
-    async def async_login(self) -> None:
-        self.calls.append("login")
+    async def async_ensure_token(self) -> None:
+        """The renewal entry point: refresh grant first, password second."""
+        self.calls.append("ensure")
         if self.error:
             raise self.error
+        if self.refresh_token and not self.refresh_refused:
+            self.calls.append("refresh")
+            self.refresh_token = self.rotated_refresh
+        else:
+            await self._password_login()
+        self.token_valid = True
+        self.access_token = "fresh-token"
+
+    async def async_login(self) -> None:
+        """The password grant, as setup used to call it directly."""
+        await self._password_login()
+
+    async def _password_login(self) -> None:
+        self.calls.append("login")
+        if self.password_error:
+            raise self.password_error
         self.token_valid = True
         self.access_token = "fresh-token"
 
@@ -144,11 +166,35 @@ def test_a_valid_session_needs_no_round_trip():
     assert client.calls == []
 
 
-def test_an_expired_token_logs_in_again():
+def test_an_expired_token_is_renewed_through_the_refresh_grant():
+    """The cached refresh token is spent before the stored password.
+
+    Setup used to call the password grant directly, so every restart with an
+    expired access token traded the digest for a session even though a usable
+    grant was on file.
+    """
     client = _Client(token_valid=False)
+    client.rotated_refresh = "rotated"
     opened = _open(client)
     assert opened.offline is False
-    assert client.calls == ["login"]
+    assert client.calls == ["ensure", "refresh"]
+    assert client.refresh_token == "rotated"
+
+
+def test_a_changed_password_does_not_force_a_reauth_while_the_grant_works():
+    client = _Client(token_valid=False)
+    client.password_error = api.RokiAuthError("HTTP 400: invalid password")
+    opened = _open(client)
+    assert opened.offline is False
+    assert "login" not in client.calls
+
+
+def test_an_expired_token_without_a_usable_grant_falls_back_to_the_password():
+    client = _Client(token_valid=False)
+    client.refresh_refused = True
+    opened = _open(client)
+    assert opened.offline is False
+    assert client.calls == ["ensure", "login"]
 
 
 def test_an_unreachable_cloud_starts_from_the_cache():
@@ -158,7 +204,7 @@ def test_an_unreachable_cloud_starts_from_the_cache():
     opened = _open(client)
     assert opened.offline is True
     assert "Connection error" in (opened.reason or "")
-    assert client.calls == ["login"]
+    assert client.calls == ["ensure"]
 
 
 def test_an_unreachable_cloud_without_a_cache_still_fails():
