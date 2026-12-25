@@ -15,6 +15,7 @@ import asyncio
 import base64
 import importlib.util
 import json
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -395,6 +396,57 @@ def _decode_form(body: Any) -> dict[str, Any]:
     raw = body.decode() if isinstance(body, bytes) else str(body)
     cipher = base64.b64decode(base64.b64decode(raw.split("data=", 1)[1]))
     return json.loads(api._aes_decrypt(cipher))
+
+
+def test_both_grants_turn_expires_in_into_the_same_deadline() -> None:
+    """The password grant and the refresh grant read the same field.
+
+    The cloud normally answers ``expires_in`` in seconds, but the Android app
+    has millisecond fields next to it, so the guard belongs to one rule that
+    both grants use.  A copy that loses it would hand back a token that is dead
+    for the next three years, or -- worse -- one that is dead on arrival.
+    """
+
+    async def scenario() -> None:
+        session = _FormSession(expires_in=120_000_000)
+        client = _client(session)
+        await client.async_ensure_token()
+        assert 100_000 < client.expires_at - time.time() < 200_000
+
+        client.expires_at = 0.0
+        client.refresh_token = "ref"
+        await client.async_ensure_token()
+        assert [form["grant_type"] for form in session.forms] == [
+            api.GRANT_TYPE,
+            api.GRANT_TYPE_REFRESH,
+        ]
+        assert 100_000 < client.expires_at - time.time() < 200_000
+
+    _run(scenario)
+
+
+def test_both_grants_keep_the_ten_minute_floor() -> None:
+    """A server that answers ``expires_in=0`` must still leave a usable token.
+
+    Otherwise the client logs in, the token looks expired before the login
+    sequence has finished, and every request spends another grant -- or, from
+    inside the re-login lock, waits on itself.
+    """
+
+    async def scenario() -> None:
+        session = _FormSession(expires_in=0)
+        client = _client(session)
+        await client.async_ensure_token()
+        assert client.token_valid is True
+        assert 595 < client.expires_at - time.time() <= 600
+
+        client.expires_at = 0.0
+        client.refresh_token = "ref"
+        await client.async_ensure_token()
+        assert client.token_valid is True
+        assert 595 < client.expires_at - time.time() <= 600
+
+    _run(scenario)
 
 
 def test_the_refresh_token_is_tried_before_the_password() -> None:

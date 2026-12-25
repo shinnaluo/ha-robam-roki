@@ -75,6 +75,20 @@ LOGIN_PASSWORD = "mobilePassword"
 _MIN_TOKEN_LIFETIME = 600
 
 
+def _token_expiry(data: Mapping[str, Any]) -> float:
+    """When the access token dies, from an oauth reply's ``expires_in``.
+
+    One rule, one place: the password grant and the refresh grant read the same
+    field, and a millisecond value from either of them would otherwise produce a
+    token that is dead the moment it arrives.  ``_MIN_TOKEN_LIFETIME`` is the
+    floor for the same reason -- the local clock may be ahead of the server's.
+    """
+    expires_in = as_int(data.get("expires_in"), 0)
+    if expires_in > 10_000_000:
+        expires_in //= 1000
+    return time.time() + max(expires_in, _MIN_TOKEN_LIFETIME)
+
+
 class RokiError(Exception):
     """Base error."""
 
@@ -431,10 +445,7 @@ class RokiClient:
         self.token_type = str(data.get("token_type") or self.token_type or "bearer")
         if data.get("refresh_token"):
             self.refresh_token = str(data["refresh_token"])
-        expires_in = as_int(data.get("expires_in"), 0)
-        if expires_in > 10_000_000:
-            expires_in //= 1000
-        self.expires_at = time.time() + max(expires_in, _MIN_TOKEN_LIFETIME)
+        self.expires_at = _token_expiry(data)
         _LOGGER.debug("Refreshed the ROKI access token without a password")
         return True
 
@@ -637,11 +648,7 @@ class RokiClient:
         self.access_token = str(access_token)
         self.token_type = str(data.get("token_type") or "bearer")
         self.refresh_token = data.get("refresh_token")
-        expires_in = as_int(data.get("expires_in"), 0)
-        # `expires_in` is usually seconds; guard against millisecond values.
-        if expires_in > 10_000_000:
-            expires_in //= 1000
-        self.expires_at = time.time() + max(expires_in, _MIN_TOKEN_LIFETIME)
+        self.expires_at = _token_expiry(data)
 
         # The calls below run while the caller may already hold ``_relogin_lock``
         # (async_ensure_token logs in from inside it).  They must not try to take
@@ -916,11 +923,6 @@ class RokiClient:
         if last_error:
             raise last_error
         raise RokiApiError("Light control failed")
-
-    async def async_set_smart_switch(
-        self, device_id: str, function: str, params: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        return await self.async_invoke(device_id, function, params)
 
     # -- server sent events ----------------------------------------------
 
