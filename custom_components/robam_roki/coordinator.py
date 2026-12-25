@@ -1251,6 +1251,11 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             _LOGGER.info(
                 "ROKI MQTT dials %s:%s instead of the vendor broker", host, port
             )
+        # One retry loop can run for hours, and at the capped backoff it dials
+        # every two minutes: say why the MQTT half is quiet exactly once -- as a
+        # warning, because that is what the README promises a user will find in
+        # the log -- then drop back to debug until a connection succeeds again.
+        reported_failure = False
         while not self._stopping:
             mqtt: RokiMqttClient | None = None
             try:
@@ -1280,6 +1285,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 self._mqtt = mqtt
                 self._mqtt_connected = True
                 backoff = 5
+                reported_failure = False
                 _LOGGER.debug("ROKI MQTT connected as %s", app_guid)
 
                 # The hood does not broadcast its state: the app asks for it
@@ -1293,7 +1299,17 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - keep retrying
-                _LOGGER.debug("ROKI MQTT setup failed: %s", err)
+                if reported_failure:
+                    _LOGGER.debug("ROKI MQTT setup failed: %s", err)
+                else:
+                    reported_failure = True
+                    _LOGGER.warning(
+                        "ROKI MQTT to %s:%s is unavailable (%s); retrying in the "
+                        "background",
+                        host,
+                        port,
+                        err,
+                    )
             finally:
                 self._mqtt_connected = False
                 if self._mqtt is not None:

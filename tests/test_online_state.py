@@ -1164,3 +1164,153 @@ def test_the_local_broker_is_announced_once_however_often_the_loop_retries(
     assert len(dialled) >= 3, "the loop did not retry"
     assert len(announcements) == 1
     assert "192.168.1.10" in announcements[0].getMessage()
+
+
+def test_an_unreachable_broker_is_reported_once_at_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A dead broker has to leave a trace an ordinary log actually shows.
+
+    The README tells the user the log explains a silent MQTT half, and a debug
+    line is not that: custom-component debug logging is off by default, so the
+    retry loop looked exactly like an integration doing nothing.  One warning
+    naming the endpoint and the reason answers "why is the hood quiet", and the
+    rest of the retries stay at debug so a long outage does not fill the log.
+    """
+    instance = _make_coordinator(
+        [MQTT_DEVICE], options={const.CONF_MQTT_HOST: "192.168.1.10"}
+    )
+    dialled: list[_DialingMqtt] = []
+
+    def _factory(app_guid: str, *, host: str, port: int, on_message=None):
+        client = _DialingMqtt(app_guid, host=host, port=port)
+        dialled.append(client)
+        return client
+
+    real_sleep = asyncio.sleep
+
+    async def _no_wait(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _no_wait)
+    monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
+
+    async def _scenario() -> None:
+        task = asyncio.create_task(instance._mqtt_loop())
+        for _ in range(500):
+            await real_sleep(0)
+            if len(dialled) >= 3:
+                break
+        instance._stopping = True
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_scenario())
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "is unavailable" in record.getMessage()
+    ]
+    assert len(dialled) >= 3, "the loop did not retry"
+    assert len(warnings) == 1, [w.getMessage() for w in warnings]
+    message = warnings[0].getMessage()
+    assert "192.168.1.10" in message
+    assert "nothing is listening in this test" in message
+
+
+class _FlakyMqtt:
+    """Connects on the attempts its pattern allows, refuses the rest."""
+
+    pattern: tuple[bool, ...] = (True,)
+    attempts = 0
+
+    def __init__(self, app_guid: str, *, host: str, port: int) -> None:
+        type(self).attempts += 1
+        self.number = type(self).attempts
+        self.allowed = (
+            type(self).pattern[self.number - 1]
+            if self.number <= len(type(self).pattern)
+            else False
+        )
+        self.app_guid = app_guid
+        self.dialled = (host, port)
+        self.topics: set[str] = set()
+        self.connected = self.allowed
+
+    def add_topics(self, topics) -> None:
+        self.topics = set(topics)
+
+    def _refuse(self) -> mqtt.RokiMqttError:
+        return mqtt.RokiMqttError(f"attempt {self.number} refused")
+
+    async def async_start(self) -> None:
+        if not self.connected:
+            raise self._refuse()
+
+    async def async_wait_connected(self, timeout: float = 0.0) -> None:
+        if not self.connected:
+            raise self._refuse()
+
+    async def async_publish(self, topic: str, payload: bytes) -> None:
+        # The hood answers nothing here, so the connection "drops" after the
+        # first poll and the loop goes back to the top to try again.
+        self.connected = False
+
+    async def async_stop(self) -> None:
+        self.connected = False
+
+
+def test_a_failure_after_a_working_connection_is_reported_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning re-arms, or a broker that dies later would go silent for good.
+
+    Quieting the retries must not quiet the news: once a connection has worked,
+    the next failure is a new fact about the install and deserves its own line.
+    """
+    _FlakyMqtt.pattern = (False, True)
+    _FlakyMqtt.attempts = 0
+    instance = _make_coordinator([MQTT_DEVICE])
+    dialled: list[_FlakyMqtt] = []
+
+    def _factory(app_guid: str, *, host: str, port: int, on_message=None):
+        client = _FlakyMqtt(app_guid, host=host, port=port)
+        dialled.append(client)
+        return client
+
+    real_sleep = asyncio.sleep
+
+    async def _no_wait(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _no_wait)
+    monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
+
+    async def _scenario() -> None:
+        task = asyncio.create_task(instance._mqtt_loop())
+        for _ in range(500):
+            await real_sleep(0)
+            if len(dialled) >= 3:
+                break
+        instance._stopping = True
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(_scenario())
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "is unavailable" in record.getMessage()
+    ]
+    assert len(dialled) >= 3, "the loop did not retry"
+    # Refused, then connected, then refused again: the second refusal is new
+    # news, so the warning comes back exactly once more.
+    assert len(warnings) == 2, [w.getMessage() for w in warnings]
+    assert "attempt 1 refused" in warnings[0].getMessage()
+    assert "attempt 3 refused" in warnings[1].getMessage()
