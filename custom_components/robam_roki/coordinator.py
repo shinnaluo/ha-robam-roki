@@ -663,6 +663,12 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     def _persist_session(self) -> None:
         """Store a refreshed token back into the config entry."""
+        if not self.client.access_token:
+            # A cold start whose login was refused holds an empty client, and
+            # this runs after an update that only succeeded because the MQTT
+            # hoods answered.  Writing that empty session over the cached one
+            # would undo exactly what the offline path leaves alone.
+            return
         updates: dict[str, Any] = {}
         if self.entry.data.get(CONF_ACCESS_TOKEN) != self.client.access_token:
             updates[CONF_ACCESS_TOKEN] = self.client.access_token

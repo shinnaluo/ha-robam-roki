@@ -486,6 +486,48 @@ def _poll_coordinator(
     return instance
 
 
+def test_an_empty_client_never_writes_over_the_cached_session():
+    """The offline start declines to write the session; nothing else may.
+
+    A cold start whose login was refused leaves the client without a token, and
+    the update that follows can still succeed -- the MQTT hoods answer over
+    their own socket.  Persisting that empty session then drops the cached token
+    the offline path deliberately preserved, and the next restart has to log in
+    from scratch (or ask the user, if the password no longer works).
+    """
+    instance = _poll_coordinator([REST_DEVICE], {REST_GUID: {"power": 1}})
+    instance.entry.data = {
+        const.CONF_ACCESS_TOKEN: "cached-token",
+        const.CONF_TOKEN_TYPE: "bearer",
+        const.CONF_TOKEN_EXPIRES_AT: 1234.5,
+    }
+    writes: list[dict[str, Any]] = []
+    instance.hass.config_entries = types.SimpleNamespace(
+        async_update_entry=lambda entry, data: writes.append(data)
+    )
+
+    asyncio.run(instance._async_update_data())
+
+    assert writes == []
+
+
+def test_a_refreshed_session_is_still_written():
+    """The guard above must not swallow the write it exists to allow."""
+    instance = _poll_coordinator([REST_DEVICE], {REST_GUID: {"power": 1}})
+    instance.entry.data = {const.CONF_ACCESS_TOKEN: "old", const.CONF_TOKEN_TYPE: None}
+    instance.client.access_token = "fresh"
+    instance.client.token_type = "bearer"
+    writes: list[dict[str, Any]] = []
+    instance.hass.config_entries = types.SimpleNamespace(
+        async_update_entry=lambda entry, data: writes.append(data)
+    )
+
+    asyncio.run(instance._async_update_data())
+
+    assert len(writes) == 1
+    assert writes[0][const.CONF_ACCESS_TOKEN] == "fresh"
+
+
 def test_a_pushed_hood_is_not_polled_over_rest():
     # The REST endpoint only answers with the cloud's cache for MQTT hoods;
     # asking on every interval overwrote each fresh frame with a stale one.
