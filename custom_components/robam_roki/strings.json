@@ -270,7 +270,9 @@
           "scan_interval": "Polling interval (seconds)",
           "enable_sse": "Enable real-time push (SSE/MQTT)",
           "countdown_auto_off": "Turn the hood off when the countdown ends (the appliance itself only beeps)",
-          "allow_unverified_controls": "Allow unverified controls (experimental)"
+          "allow_unverified_controls": "Allow unverified controls (experimental)",
+          "mqtt_host": "MQTT broker (blank = vendor cloud)",
+          "mqtt_port": "MQTT port"
         }
       },
       "learn": {
@@ -330,7 +332,8 @@
     },
     "error": {
       "invalid_levels": "Enter positive levels separated by commas, for example 1,2,3,6",
-      "device_required": "Select a device"
+      "device_required": "Select a device",
+      "invalid_mqtt_host": "Enter a bare host name or IP, without scheme or port"
     },
     "abort": {
       "learn_started": "Learning started: operate the feature in the official App now. A session ends by itself after at most 600 seconds, or stop it here early.",

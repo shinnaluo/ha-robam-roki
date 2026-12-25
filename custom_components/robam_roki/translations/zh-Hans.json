@@ -270,7 +270,9 @@
           "scan_interval": "轮询间隔（秒）",
           "enable_sse": "启用实时推送（SSE/MQTT）",
           "countdown_auto_off": "倒计时结束后自动关机（设备本身只会蜂鸣提醒）",
-          "allow_unverified_controls": "允许未验证的控制（实验性）"
+          "allow_unverified_controls": "允许未验证的控制（实验性）",
+          "mqtt_host": "MQTT 服务器（留空＝官方云端）",
+          "mqtt_port": "MQTT 端口"
         }
       },
       "learn": {
@@ -330,7 +332,8 @@
     },
     "error": {
       "invalid_levels": "请输入用逗号分隔的正整数档位，例如 1,2,3,6",
-      "device_required": "请选择设备"
+      "device_required": "请选择设备",
+      "invalid_mqtt_host": "请填写不带端口和协议的主机名或 IP，例如 192.168.1.10"
     },
     "abort": {
       "learn_started": "已开始学习：现在用官方 App 操作要接入的功能。最长 600 秒后自动结束，也可以回到这里手动提前结束。",

@@ -26,6 +26,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Shared protocol constants from the official ROKI Android app: identical
 # for every installation, not user credentials, containing no account data.
+# This module is also loaded standalone by tools/roki_cli.py (imported by file
+# path, no package), so it must not import from .const; the two copies of the
+# broker address are kept honest by test_mqtt.test_default_broker_matches_const.
 MQTT_HOST = "mqtt.myroki.com"
 MQTT_PORT = 1883
 MQTT_KEEPALIVE = 30

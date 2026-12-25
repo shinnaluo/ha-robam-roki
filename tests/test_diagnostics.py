@@ -102,6 +102,38 @@ async def test_diagnostics_redacts_credentials():
 
 
 @pytest.mark.asyncio
+async def test_diagnostics_reports_which_broker_the_mqtt_plane_dials():
+    """ "Why is this still talking to the internet" must be answerable from the
+    dump, so the effective endpoint is exported rather than inferred."""
+    hass = MagicMock()
+    coordinator = MagicMock()
+    coordinator._sse_connected = False
+    coordinator._mqtt_connected = True
+    coordinator.enable_sse = False
+    coordinator.devices = []
+    coordinator.data = {}
+
+    def _diag(options):
+        entry = MagicMock()
+        entry.title = "13800000000"
+        entry.data = {}
+        entry.options = options
+        entry.runtime_data = MagicMock()
+        entry.runtime_data.coordinator = coordinator
+        return async_get_config_entry_diagnostics(hass, entry)
+
+    vendor = (await _diag({"scan_interval": 60}))["coordinator"]
+    assert vendor["mqtt_endpoint"] == {"host": "mqtt.myroki.com", "port": 1883}
+    assert vendor["mqtt_local_override"] is False
+
+    local = (
+        await _diag({"mqtt_host": "192.168.1.10", "mqtt_port": 1884})
+    )["coordinator"]
+    assert local["mqtt_endpoint"] == {"host": "192.168.1.10", "port": 1884}
+    assert local["mqtt_local_override"] is True
+
+
+@pytest.mark.asyncio
 async def test_device_diagnostics():
     hass = MagicMock()
     coordinator = MagicMock()

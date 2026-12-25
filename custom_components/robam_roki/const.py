@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 DOMAIN = "robam_roki"
@@ -32,6 +32,60 @@ DEFAULT_MAX_LEVEL = 3
 #: safety net (and the sole source for devices without push).
 DEFAULT_SCAN_INTERVAL = 60
 DEFAULT_ENABLE_SSE = True
+
+# -- MQTT data plane ------------------------------------------------------
+# Legacy hoods are reached through one MQTT broker.  Normally that is the
+# vendor's, named by ``DEFAULT_MQTT_HOST``.  A hood whose DNS for that name has
+# been pointed at a broker on the LAN still works untouched -- it simply
+# resolves elsewhere -- so these options exist for the cases where the LAN
+# broker cannot take over the name: a broker on another machine, or one that
+# has to listen on a port other than 1883 because something else already owns
+# it.  An empty host means "use the vendor broker".
+CONF_MQTT_HOST = "mqtt_host"
+CONF_MQTT_PORT = "mqtt_port"
+DEFAULT_MQTT_HOST = "mqtt.myroki.com"
+DEFAULT_MQTT_PORT = 1883
+
+
+def normalize_mqtt_host(value: Any) -> str:
+    """Return a bare host name or IPv4 address, or ``""`` when unusable.
+
+    The field takes a host, not a URL and not a ``host:port`` pair -- a colon,
+    a slash, an ``@`` or whitespace all mean the user pasted something else,
+    and silently connecting somewhere unintended is worse than falling back to
+    the vendor broker.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "/" in text or "@" in text or ":" in text:
+        return ""
+    if any(char.isspace() for char in text):
+        return ""
+    return text
+
+
+def mqtt_endpoint(options: Mapping[str, Any] | None = None) -> tuple[str, int]:
+    """Return ``(host, port)`` the MQTT client should dial.
+
+    Any unusable option falls back to the vendor endpoint field by field, so a
+    half-filled form (host set, port left blank) still works.
+    """
+    opts: Mapping[str, Any] = options or {}
+    host = normalize_mqtt_host(opts.get(CONF_MQTT_HOST)) or DEFAULT_MQTT_HOST
+    raw_port = opts.get(CONF_MQTT_PORT)
+    try:
+        port = int(raw_port) if raw_port not in (None, "") else DEFAULT_MQTT_PORT
+    except (TypeError, ValueError):
+        port = DEFAULT_MQTT_PORT
+    if not 1 <= port <= 65535:
+        port = DEFAULT_MQTT_PORT
+    return host, port
+
+
+def mqtt_is_local(options: Mapping[str, Any] | None = None) -> bool:
+    """Whether the MQTT data plane was redirected away from the vendor host."""
+    return mqtt_endpoint(options)[0] != DEFAULT_MQTT_HOST
 
 # Countdown range in minutes.  The protocol carries FanTime as one unsigned
 # byte, so 255 is the ceiling; the app's hour+minute picker tops out at

@@ -360,6 +360,8 @@ OPTION_FIELDS = [
     "enable_sse",
     "countdown_auto_off",
     "allow_unverified_controls",
+    "mqtt_host",
+    "mqtt_port",
 ]
 
 
@@ -816,6 +818,40 @@ def test_a_blank_level_list_falls_back_to_the_model_table(tmp_path: Path) -> Non
     result = _run(flow.async_step_general({"levels": "  ", "scan_interval": 30}))
     assert result["type"] == "create_entry"
     assert "levels" not in result["data"]
+
+
+def test_the_general_form_saves_a_local_broker_override(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(tmp_path)
+    result = _run(
+        flow.async_step_general(
+            {
+                "scan_interval": 60,
+                "mqtt_host": "  192.168.1.10  ",
+                "mqtt_port": 1884,
+            }
+        )
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"]["mqtt_host"] == "192.168.1.10"
+    assert result["data"]["mqtt_port"] == 1884
+
+
+def test_a_blank_broker_host_keeps_the_vendor_broker(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(tmp_path)
+    result = _run(
+        flow.async_step_general({"scan_interval": 60, "mqtt_host": "   "})
+    )
+    assert result["type"] == "create_entry"
+    assert "mqtt_host" not in result["data"]
+
+
+def test_a_pasted_url_is_rejected_instead_of_reinterpreted(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(tmp_path)
+    result = _run(
+        flow.async_step_general({"mqtt_host": "http://192.168.1.10:1883"})
+    )
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "invalid_mqtt_host"}
 
 
 # -- learning mode ------------------------------------------------------

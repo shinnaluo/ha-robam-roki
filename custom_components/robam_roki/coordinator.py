@@ -44,6 +44,8 @@ from .const import (
     COUNTDOWN_EMPTY_GRACE_SECONDS,
     DEFAULT_ALLOW_UNVERIFIED_CONTROLS,
     DEFAULT_COUNTDOWN_AUTO_OFF,
+    DEFAULT_MQTT_HOST,
+    DEFAULT_MQTT_PORT,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     IDLE_POLL_MAX_SECONDS,
@@ -54,6 +56,7 @@ from .const import (
     MAX_COUNTDOWN_MINUTES,
     MQTT_POLL_SECONDS,
     OFFLINE_AFTER_POLLS,
+    mqtt_endpoint,
 )
 from . import learn
 from .coordinator_learn import LearnMixin
@@ -1223,8 +1226,20 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 if not self.client.user_id:
                     await self.client.async_get_user()
 
+                host, port = mqtt_endpoint(
+                    getattr(self.entry, "options", None) or {}
+                )
+                if (host, port) != (DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT):
+                    _LOGGER.info(
+                        "ROKI MQTT dials %s:%s instead of the vendor broker",
+                        host,
+                        port,
+                    )
                 mqtt = RokiMqttClient(
-                    app_guid, on_message=self._handle_mqtt_message
+                    app_guid,
+                    host=host,
+                    port=port,
+                    on_message=self._handle_mqtt_message,
                 )
                 mqtt_ids = self._index().mqtt_ids
                 topics = {topic_for(guid) for guid in mqtt_ids}

@@ -11,6 +11,7 @@ the gear the hood is actually running on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import importlib.util
 import sys
@@ -159,6 +160,9 @@ REST_DEVICE = {"guid": REST_GUID, "name": "油烟机9700", "dt": "R9700", "devic
 class _FakeClient:
     user_id = "1234567890"
 
+    async def async_get_app_guid(self) -> str:
+        return "RKDRD000000000000"
+
 
 class _RecordingMqtt:
     """Stands in for the broker session, recording published frames."""
@@ -193,10 +197,16 @@ class _FakeHass:
         return types.SimpleNamespace(done=lambda: False)
 
 
-def _make_coordinator(devices: list[dict[str, Any]], scan_interval: int = 30) -> Any:
+def _make_coordinator(
+    devices: list[dict[str, Any]],
+    scan_interval: int = 30,
+    options: dict[str, Any] | None = None,
+) -> Any:
     """Build a coordinator without running its __init__ side effects."""
     instance = object.__new__(RokiCoordinator)
-    instance.entry = types.SimpleNamespace(options={}, data={}, entry_id="test")
+    instance.entry = types.SimpleNamespace(
+        options=dict(options or {}), data={}, entry_id="test"
+    )
     instance.client = _FakeClient()
     instance.devices = devices
     instance.update_interval = __import__("datetime").timedelta(seconds=scan_interval)
@@ -204,6 +214,7 @@ def _make_coordinator(devices: list[dict[str, Any]], scan_interval: int = 30) ->
     instance._last_publish = {}
     instance._cloud_online = {}
     instance._mqtt_connected = False
+    instance._mqtt = None
     instance.hass = _FakeHass()
     instance.enable_sse = True
     instance._sse_task = None
@@ -896,3 +907,77 @@ def test_a_first_frame_for_an_unknown_device_is_published():
     instance.data = {}
     instance.async_apply(REST_GUID, {"level": 2})
     assert instance.data == {REST_GUID: {"level": 2}}
+
+
+# -- local broker --------------------------------------------------------
+
+
+class _DialingMqtt:
+    """Records the endpoint the loop dialled, then refuses to connect."""
+
+    def __init__(self, app_guid: str, *, host: str, port: int) -> None:
+        self.app_guid = app_guid
+        self.dialled = (host, port)
+        self.topics: set[str] = set()
+
+    def add_topics(self, topics) -> None:
+        self.topics = set(topics)
+
+    async def async_start(self) -> None:
+        raise mqtt.RokiMqttError("nothing is listening in this test")
+
+    async def async_wait_connected(self, timeout: float = 0.0) -> None:
+        raise mqtt.RokiMqttError("nothing is listening in this test")
+
+    async def async_stop(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, (const.DEFAULT_MQTT_HOST, const.DEFAULT_MQTT_PORT)),
+        ({const.CONF_MQTT_HOST: ""}, (const.DEFAULT_MQTT_HOST, const.DEFAULT_MQTT_PORT)),
+        (
+            {const.CONF_MQTT_HOST: "192.168.1.10", const.CONF_MQTT_PORT: 1884},
+            ("192.168.1.10", 1884),
+        ),
+    ],
+)
+def test_async_start_push_dials_the_configured_broker(
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+    expected: tuple[str, int],
+) -> None:
+    """The options reach the socket, not just the schema.
+
+    A hood whose DNS points the vendor name at a local broker needs nothing
+    from these options; one on another machine or port needs exactly this
+    hand-off, and silently dialling the cloud instead would look like the
+    hood being offline rather than a misconfiguration.
+    """
+    instance = _make_coordinator([MQTT_DEVICE], options=options)
+    dialled: list[_DialingMqtt] = []
+
+    def _factory(app_guid: str, *, host: str, port: int, on_message=None):
+        client = _DialingMqtt(app_guid, host=host, port=port)
+        dialled.append(client)
+        return client
+
+    monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
+
+    async def _scenario() -> None:
+        task = asyncio.create_task(instance._mqtt_loop())
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if dialled:
+                break
+        instance._stopping = True
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_scenario())
+
+    assert dialled, "the MQTT loop never built a client"
+    assert dialled[0].dialled == expected

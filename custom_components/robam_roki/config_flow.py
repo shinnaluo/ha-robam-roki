@@ -28,6 +28,8 @@ from .const import (
     CONF_ENABLE_SSE,
     CONF_LEVELS,
     CONF_MAX_LEVEL,
+    CONF_MQTT_HOST,
+    CONF_MQTT_PORT,
     CONF_PASSWORD,
     CONF_PASSWORD_HASH,
     CONF_PHONE,
@@ -41,10 +43,12 @@ from .const import (
     DEFAULT_ENABLE_SSE,
     DEFAULT_LEVELS,
     DEFAULT_MAX_LEVEL,
+    DEFAULT_MQTT_PORT,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     LEARN_DEFAULT_SECONDS,
     LEARN_MAX_SECONDS,
+    normalize_mqtt_host,
 )
 
 from .flow_helpers import (
@@ -431,25 +435,27 @@ class RobamRokiOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         if user_input is not None:
             # A blank level list means "use the model table"; anything else
-            # must be a clean ascending ladder.
+            # must be a clean ascending ladder.  A blank broker host means
+            # "the vendor broker", and anything unusable is rejected here
+            # rather than silently falling back once the entry reloads.
             raw_levels = str(user_input.get(CONF_LEVELS) or "").strip()
-            if raw_levels:
-                levels = _parse_levels(raw_levels)
-                if not levels:
-                    errors["base"] = "invalid_levels"
-                else:
-                    user_input = {
-                        **user_input,
-                        CONF_LEVELS: ",".join(str(level) for level in levels),
-                    }
-                    return self.async_create_entry(title="", data=user_input)
+            raw_host = str(user_input.get(CONF_MQTT_HOST) or "").strip()
+            levels = _parse_levels(raw_levels) if raw_levels else []
+            if raw_levels and not levels:
+                errors["base"] = "invalid_levels"
+            elif raw_host and not normalize_mqtt_host(raw_host):
+                errors["base"] = "invalid_mqtt_host"
             else:
-                user_input = {
-                    key: value
-                    for key, value in user_input.items()
-                    if key != CONF_LEVELS
-                }
-                return self.async_create_entry(title="", data=user_input)
+                data = dict(user_input)
+                if levels:
+                    data[CONF_LEVELS] = ",".join(str(level) for level in levels)
+                else:
+                    data.pop(CONF_LEVELS, None)
+                if raw_host:
+                    data[CONF_MQTT_HOST] = normalize_mqtt_host(raw_host)
+                else:
+                    data.pop(CONF_MQTT_HOST, None)
+                return self.async_create_entry(title="", data=data)
 
         options = self._options()
         schema = vol.Schema(
@@ -490,6 +496,17 @@ class RobamRokiOptionsFlow(OptionsFlow):
                         )
                     ),
                 ): bool,
+                # Local broker override.  Empty keeps the vendor broker,
+                # which is also what a DNS redirect needs: the hood and this
+                # integration both simply resolve the vendor name elsewhere.
+                vol.Optional(
+                    CONF_MQTT_HOST,
+                    default=str(options.get(CONF_MQTT_HOST) or ""),
+                ): str,
+                vol.Optional(
+                    CONF_MQTT_PORT,
+                    default=int(options.get(CONF_MQTT_PORT) or DEFAULT_MQTT_PORT),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
             }
         )
         return self.async_show_form(

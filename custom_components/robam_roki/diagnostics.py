@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntry
 
+from .const import DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT, mqtt_endpoint
 from .coordinator import RokiCoordinator, mask_phone
 from .redact import REDACTED, SENSITIVE_KEYS, mask_guid, redact_secrets
 
@@ -69,6 +70,7 @@ async def async_get_config_entry_diagnostics(
             sanitized_coordinator_data[masked_key] = redact_secrets(state)
 
     # Sanitize known registered devices
+    mqtt_host, mqtt_port = mqtt_endpoint(dict(entry.options))
     sanitized_devices = [
         _sanitize_device_data(d) for d in coordinator.devices
     ]
@@ -85,6 +87,11 @@ async def async_get_config_entry_diagnostics(
             "sse_connected": coordinator._sse_connected,
             "mqtt_connected": coordinator._mqtt_connected,
             "enable_sse": coordinator.enable_sse,
+            # Which broker the MQTT data plane dials, so a "why is this still
+            # going to the internet" report can be answered from the dump.
+            "mqtt_endpoint": {"host": mqtt_host, "port": mqtt_port},
+            "mqtt_local_override": (mqtt_host, mqtt_port)
+            != (DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT),
             "polling": _polling_summary(coordinator),
             "data": sanitized_coordinator_data,
         },
