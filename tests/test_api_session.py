@@ -294,9 +294,17 @@ def test_a_real_guid_is_not_flagged_local() -> None:
 class _FormSession(_Session):
     """Decrypts the login body so the grant and password can be read back."""
 
-    def __init__(self, *, expires_in: int = 3600, refresh_ok: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        expires_in: int = 3600,
+        refresh_ok: bool = True,
+        refresh_failures: int = 0,
+    ) -> None:
         super().__init__(expires_in=expires_in)
         self.refresh_ok = refresh_ok
+        # How many refresh attempts die before they reach the cloud at all.
+        self.refresh_failures = refresh_failures
         self.forms: list[dict[str, Any]] = []
 
     def request(self, method: str, url: str, **kwargs: Any) -> _Response:
@@ -304,6 +312,14 @@ class _FormSession(_Session):
         if path.endswith("/oauth/token"):
             form = _decode_form(kwargs.get("data"))
             self.forms.append(form)
+            if (
+                form.get("grant_type") == api.GRANT_TYPE_REFRESH
+                and self.refresh_failures > 0
+            ):
+                self.refresh_failures -= 1
+                # What a dead uplink does: the request never leaves, so the
+                # cloud has no opinion about this grant.
+                raise TimeoutError("the network is gone")
             if form.get("grant_type") == api.GRANT_TYPE_REFRESH and not self.refresh_ok:
                 # The cloud answers a bad refresh token with a non-zero rc, not
                 # a 4xx, so the fallback lives in the body.
@@ -363,6 +379,39 @@ def test_an_unsupported_refresh_falls_back_and_is_not_retried() -> None:
             api.GRANT_TYPE,
             api.GRANT_TYPE,
         ]
+
+    _run(scenario)
+
+
+def test_a_network_blip_does_not_retire_the_refresh_grant() -> None:
+    """A grant the cloud never saw is not a grant the cloud refused.
+
+    Latching on a transport failure would retire a still-valid refresh token
+    for the rest of the session: every later expiry would need the password, and
+    a changed password would then send the user through re-auth even though the
+    refresh token was fine the whole time.
+    """
+
+    async def scenario() -> None:
+        session = _FormSession(refresh_failures=1)
+        client = _client(session)
+        await client.async_ensure_token()
+
+        client.expires_at = 0.0
+        client.refresh_token = "ref"
+        await client.async_ensure_token()
+
+        client.expires_at = 0.0
+        client.refresh_token = "ref"
+        await client.async_ensure_token()
+
+        assert [form["grant_type"] for form in session.forms] == [
+            api.GRANT_TYPE,
+            api.GRANT_TYPE_REFRESH,
+            api.GRANT_TYPE,
+            api.GRANT_TYPE_REFRESH,
+        ]
+        assert client.token_valid is True
 
     _run(scenario)
 

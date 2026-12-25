@@ -396,11 +396,31 @@ class RokiClient:
                 authenticated=False,
             )
             data = self._check(payload)
-        except RokiError as err:
+        except RokiAuthError as err:
+            # 401/403 (or an auth rc) on the grant itself: this refresh token
+            # is dead, so do not spend another round trip finding that out.
             self._refresh_unsupported = True
             _LOGGER.debug(
                 "Refresh grant refused, falling back to the password: %s", err
             )
+            return False
+        except RokiApiError as err:
+            # Only an explicit refusal is worth remembering.  A transport
+            # failure means the cloud never saw the grant at all, and latching
+            # on it would retire a still-valid refresh token for the rest of
+            # the session -- every later expiry would need the password, and an
+            # account whose password changed would be pushed into re-auth while
+            # its refresh token was still good.
+            if err.status is not None or err.rc is not None:
+                self._refresh_unsupported = True
+                _LOGGER.debug(
+                    "Refresh grant refused, falling back to the password: %s", err
+                )
+            else:
+                _LOGGER.debug("Refresh grant did not reach the cloud: %s", err)
+            return False
+        except RokiError as err:
+            _LOGGER.debug("Refresh grant failed, falling back to the password: %s", err)
             return False
         access_token = data.get("access_token")
         if not access_token:
