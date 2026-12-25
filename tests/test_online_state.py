@@ -697,6 +697,44 @@ def test_an_expired_session_still_reaches_the_reauth_flow():
     assert set(instance.client.polls) == {REST_GUID, OTHER_REST["guid"]}
 
 
+class _UnreachableClient(_BatchClient):
+    """Every request fails with a connection error, not an auth one."""
+
+    def __init__(self) -> None:
+        super().__init__(error=coordinator_module.RokiApiError("Connection error: refused"))
+
+    async def async_get_properties(self, guid: str) -> dict[str, Any]:
+        self.polls.append(guid)
+        raise coordinator_module.RokiApiError("Connection error: refused")
+
+
+def test_a_rest_only_fleet_still_fails_when_the_cloud_is_unreachable():
+    """The documented edge of the cached start: it keeps the *local* data plane
+    alive, and a REST/SSE-only account has none.  Raising keeps Home Assistant
+    retrying with backoff; publishing an entry that can never show data would
+    look like a working integration and hide the outage."""
+    instance = _batch_coordinator()
+    instance.client = _UnreachableClient()
+
+    with pytest.raises(coordinator_module.UpdateFailed):
+        asyncio.run(instance._async_update_data())
+
+
+def test_an_mqtt_fleet_survives_the_same_outage():
+    """The mirror case, so the rule above cannot be satisfied by failing
+    everything: with one MQTT device present the coordinator stays successful
+    and only the polled devices are dropped."""
+    instance = _make_coordinator([MQTT_DEVICE])
+    instance.client = _UnreachableClient()
+    # Push off, so the hood is polled and the failed poll has to be absorbed.
+    instance.enable_sse = False
+    instance.data = {MQTT_GUID: {"fanLevel": 2}}
+
+    data = asyncio.run(instance._async_update_data())
+
+    assert data == {}
+
+
 def test_one_device_is_never_batched():
     instance = _batch_coordinator(batch={REST_GUID: {"power": 1}})
     instance.devices = [REST_DEVICE]
