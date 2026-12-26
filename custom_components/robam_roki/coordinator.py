@@ -443,11 +443,34 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         if not self.mqtt_device_ids_for(MQTT_CLOUD):
             return
         tasks = self.__dict__.setdefault("_mqtt_tasks", {})
-        if MQTT_CLOUD in tasks:
+        if self._mqtt_task_running(MQTT_CLOUD):
             return
         tasks[MQTT_CLOUD] = self.hass.async_create_background_task(
             self._mqtt_loop(MQTT_CLOUD), f'{DOMAIN} mqtt cloud'
         )
+
+    def _mqtt_task_running(self, transport: str) -> bool:
+        """Whether a loop is still alive on this transport.
+
+        The table is not a reliable answer on its own: the vendor link is
+        cancelled on purpose once every device is local (see
+        ``_prune_unused_links``), and a cancelled task stays in the table until
+        it has actually unwound.  Reading the entry alone would then refuse to
+        start the vendor link again, and a LAN broker that goes down later
+        would leave its devices without any link at all -- silently, because
+        the LAN loop keeps retrying and nothing else looks wrong.
+        """
+        task = (self.__dict__.get("_mqtt_tasks") or {}).get(transport)
+        if task is None:
+            return False
+        done = getattr(task, "done", None)
+        if callable(done) and done():
+            return False
+        cancelling = getattr(task, "cancelling", None)
+        if callable(cancelling):
+            with contextlib.suppress(RuntimeError):
+                return not cancelling()
+        return True
 
     def _prune_unused_links(self) -> None:
         """Drop the vendor link once no device is left on it."""
@@ -1290,7 +1313,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         # yet belongs to it, and a command that arrives during the probe has
         # to have somewhere to go.
         for transport in reversed(self._wanted_transports()):
-            if transport in tasks:
+            if self._mqtt_task_running(transport):
                 continue
             tasks[transport] = self.hass.async_create_background_task(
                 self._mqtt_loop(transport), f"{DOMAIN} mqtt {transport}"

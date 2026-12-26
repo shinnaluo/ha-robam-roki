@@ -12,6 +12,7 @@ LAN broker has actually answered for it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime
 import time
 import types
@@ -251,6 +252,104 @@ def test_the_vendor_link_survives_while_a_device_still_needs_it():
     instance._mqtt_tasks = {MQTT_CLOUD: task}
     instance._prune_unused_links()
     assert task.cancelled is False
+
+
+class _LinkTask:
+    """Just enough of asyncio.Task for the table to be read."""
+
+    def __init__(self, *, done: bool = False, cancelling: int = 0) -> None:
+        self._done = done
+        self._cancelling = cancelling
+        self.cancelled = False
+
+    def done(self) -> bool:
+        return self._done
+
+    def cancelling(self) -> int:
+        return self._cancelling
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        self._cancelling = 1
+
+
+def test_a_cancelled_entry_does_not_block_the_vendor_link_restart():
+    """The table keeps the entry while the cancelled loop unwinds.
+
+    That leftover says nothing about whether a loop is running, and reading it
+    as "already started" would make the restart a no-op.
+    """
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._mqtt_tasks = {MQTT_CLOUD: _LinkTask(done=False, cancelling=1)}
+    instance._ensure_cloud_link()
+    assert instance.hass.background == ["robam_roki mqtt cloud"]
+
+
+def test_a_finished_entry_does_not_block_the_vendor_link_restart():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._mqtt_tasks = {MQTT_CLOUD: _LinkTask(done=True)}
+    instance._ensure_cloud_link()
+    assert instance.hass.background == ["robam_roki mqtt cloud"]
+
+
+def test_a_live_entry_is_not_replaced():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    live = _LinkTask(done=False, cancelling=0)
+    instance._mqtt_tasks = {MQTT_CLOUD: live}
+    instance._ensure_cloud_link()
+    instance._ensure_cloud_link()
+    assert instance.hass.background == []
+    assert instance._mqtt_tasks[MQTT_CLOUD] is live
+
+
+def test_start_push_does_not_skip_a_transport_whose_entry_finished():
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+    instance._mqtt_tasks = {
+        MQTT_CLOUD: _LinkTask(done=True),
+        MQTT_LOCAL: _LinkTask(done=False, cancelling=1),
+    }
+    instance.async_start_push()
+    # Both entries are dead, so both loops are started again -- but the vendor
+    # link still goes first.
+    assert instance.hass.background == [
+        "robam_roki mqtt cloud",
+        "robam_roki mqtt local",
+    ]
+
+
+def test_a_lan_broker_that_dies_hands_its_devices_back_to_the_vendor_broker():
+    """The whole path, with a real cancelled task in the table.
+
+    Every device was local, so the vendor link was pruned.  The LAN broker then
+    goes down, which clears what the probe confirmed and asks for the vendor
+    link again: without the restart the hood would have no link at all, and no
+    log line would say so.
+    """
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+
+        async def loop() -> None:
+            started.set()
+            await asyncio.sleep(3600)
+
+        task = asyncio.get_running_loop().create_task(loop())
+        instance._mqtt_tasks = {MQTT_CLOUD: task}
+        await started.wait()
+
+        instance._prune_unused_links()
+        assert task.cancelling()
+
+        instance._local_devices = set()
+        instance._ensure_cloud_link()
+        assert instance.hass.background == ["robam_roki mqtt cloud"]
+
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
 
 
 # -- subscriptions -------------------------------------------------------
