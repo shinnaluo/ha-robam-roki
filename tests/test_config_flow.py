@@ -905,6 +905,48 @@ def test_clearing_the_cloud_pin_drops_the_option(tmp_path: Path) -> None:
     assert "cloud_devices" not in result["data"]
 
 
+def test_a_pin_for_a_device_that_is_not_listed_survives_saving_the_form(
+    tmp_path: Path,
+) -> None:
+    """A pin the picker could not show must not be read as "unchecked".
+
+    The device list is refreshed from the account, so a hood can be missing
+    from it for a while -- offline, or dropped from one response.  Its pin is
+    then not an option in the form, and the picker has nothing to say about it.
+    Treating its absence from the submitted value as "the user unpinned it"
+    would silently send that hood back onto the LAN probe, which is exactly the
+    setting a user pins a misbehaving local path off.
+    """
+    missing = "R8229000000000009"
+    flow, _, _ = _options_flow(
+        tmp_path,
+        data={"devices": [dict(DEVICE)]},
+        options={"cloud_devices": [DEVICE["guid"], missing]},
+    )
+    result = _run(
+        flow.async_step_general(
+            {"scan_interval": 60, "cloud_devices": [DEVICE["guid"]]}
+        )
+    )
+    assert result["type"] == "create_entry"
+    assert sorted(result["data"]["cloud_devices"]) == sorted([DEVICE["guid"], missing])
+
+
+def test_unchecking_a_listed_device_still_unpins_it(tmp_path: Path) -> None:
+    """The device that *is* on screen answers for itself."""
+    other = "R8229000000000002"
+    flow, _, _ = _options_flow(
+        tmp_path,
+        data={"devices": [dict(DEVICE), {**DEVICE, "guid": other}]},
+        options={"cloud_devices": [DEVICE["guid"], other]},
+    )
+    result = _run(
+        flow.async_step_general({"scan_interval": 60, "cloud_devices": [other]})
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"]["cloud_devices"] == [other]
+
+
 def test_a_pasted_url_is_rejected_instead_of_reinterpreted(tmp_path: Path) -> None:
     flow, _, _ = _options_flow(tmp_path)
     result = _run(

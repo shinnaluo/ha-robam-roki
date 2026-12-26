@@ -49,6 +49,7 @@ from .const import (
     DOMAIN,
     LEARN_DEFAULT_SECONDS,
     LEARN_MAX_SECONDS,
+    cloud_only_devices,
     normalize_mqtt_host,
 )
 
@@ -461,6 +462,18 @@ class RobamRokiOptionsFlow(OptionsFlow):
                     for guid in user_input.get(CONF_CLOUD_DEVICES) or []
                     if str(guid).strip()
                 ]
+                # A device that is not in the current device list cannot appear
+                # in the picker, so the picker cannot speak for it: what is not
+                # on screen was never unchecked.  Dropping such a pin would undo
+                # in silence the one setting the form never showed, and a hood
+                # pinned off the LAN broker because its local path misbehaves
+                # would be probed again the moment it reappears.
+                offered = self._mqtt_device_choices()
+                pinned += sorted(
+                    guid
+                    for guid in cloud_only_devices(self._options())
+                    if guid not in offered and guid not in pinned
+                )
                 # The vendor-broker pin is a list of guids; an empty
                 # picker means "no pin", not "a pin with nothing in it".
                 if pinned:
