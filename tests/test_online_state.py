@@ -1074,6 +1074,80 @@ class _DialingMqtt:
         pass
 
 
+class _AcceptingMqtt:
+    """Starts cleanly and records how the loop waits for the socket."""
+
+    def __init__(self, app_guid: str, *, host: str, port: int) -> None:
+        self.app_guid = app_guid
+        self.connected = False
+        self.topics: set[str] = set()
+        self.waits: list[tuple[float, int | None]] = []
+
+    def add_topics(self, topics) -> None:
+        self.topics = set(topics)
+
+    async def async_start(self) -> None:
+        pass
+
+    async def async_wait_connected(
+        self, timeout: float = 0.0, *, give_up_after: int | None = None
+    ) -> None:
+        self.waits.append((timeout, give_up_after))
+        raise mqtt.RokiMqttError("recorded, then let the loop retry")
+
+    async def async_stop(self) -> None:
+        pass
+
+
+def test_the_loop_redials_with_a_failure_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dial must give up on its own instead of waiting out the timeout.
+
+    The client retries inside its own run loop and swallows every connection
+    error, so a wait without a budget can only end at the timeout.  A LAN
+    broker that refuses the connection then costs the full twenty seconds with
+    every device still routed to a link that cannot answer.  The client is
+    tested for honouring the budget; this pins that the loop asks for one --
+    dropping the argument leaves every other test green.
+    """
+    instance = _make_coordinator(
+        [MQTT_DEVICE], options={const.CONF_MQTT_HOST: "192.168.1.10"}
+    )
+    dialled: list[_AcceptingMqtt] = []
+
+    def _factory(app_guid: str, *, host: str, port: int, on_message=None):
+        client = _AcceptingMqtt(app_guid, host=host, port=port)
+        dialled.append(client)
+        return client
+
+    real_sleep = asyncio.sleep
+
+    async def _no_wait(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _no_wait)
+    monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
+
+    async def _scenario() -> None:
+        task = asyncio.create_task(instance._mqtt_loop(coordinator_module.MQTT_LOCAL))
+        for _ in range(100):
+            await real_sleep(0.01)
+            if dialled and dialled[0].waits:
+                break
+        instance._stopping = True
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_scenario())
+
+    assert dialled and dialled[0].waits, "the loop never waited on the socket"
+    timeout, give_up_after = dialled[0].waits[0]
+    # Twenty seconds stays the outer limit for a broker that simply does not
+    # answer; the budget is what keeps a refusal from costing all of it.
+    assert timeout == 20
+    assert give_up_after == 2
+
+
 @pytest.mark.parametrize(
     ("options", "expected", "transport"),
     [
