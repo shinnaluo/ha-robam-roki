@@ -1065,7 +1065,9 @@ class _DialingMqtt:
     async def async_start(self) -> None:
         raise mqtt.RokiMqttError("nothing is listening in this test")
 
-    async def async_wait_connected(self, timeout: float = 0.0) -> None:
+    async def async_wait_connected(
+        self, timeout: float = 0.0, *, give_up_after: int | None = None
+    ) -> None:
         raise mqtt.RokiMqttError("nothing is listening in this test")
 
     async def async_stop(self) -> None:
@@ -1303,7 +1305,9 @@ class _FlakyMqtt:
         if not self.connected:
             raise self._refuse()
 
-    async def async_wait_connected(self, timeout: float = 0.0) -> None:
+    async def async_wait_connected(
+        self, timeout: float = 0.0, *, give_up_after: int | None = None
+    ) -> None:
         if not self.connected:
             raise self._refuse()
 

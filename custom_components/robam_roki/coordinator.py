@@ -1492,7 +1492,11 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 mqtt.add_topics(self._topics_for(transport, app_guid))
 
                 await mqtt.async_start()
-                await mqtt.async_wait_connected(20)
+                # Two failed attempts is enough to call this broker down: the
+                # client retries on its own, so waiting out the full timeout
+                # only keeps every device on a link that cannot answer -- for a
+                # broker that refuses the connection, twenty seconds of it.
+                await mqtt.async_wait_connected(20, give_up_after=2)
                 links = self.__dict__.setdefault("_mqtt_links", {})
                 links[transport] = mqtt
                 self._mqtt_connected = True

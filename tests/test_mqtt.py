@@ -338,3 +338,67 @@ def test_client_speaks_mqtt_to_a_broker():
     assert topic == mqtt.topic_for(DEVICE_GUID)
     assert body[2 + topic_length :] == b"ping"
 
+
+
+async def _hang_up(reader, writer):
+    """Accept and drop the socket: enough to get a port nobody listens on."""
+    writer.close()
+
+
+async def _refusing_port() -> int:
+    server = await asyncio.start_server(_hang_up, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    server.close()
+    await server.wait_closed()
+    return port
+
+
+def test_a_dial_gives_up_after_the_client_has_failed_twice():
+    """A refused broker is known in seconds, not at the end of the timeout.
+
+    The run loop retries on its own and swallows the error, so without a
+    failure budget the caller can only wait it out -- twenty seconds of every
+    device sitting on a link that cannot answer, every time the LAN broker
+    goes away.
+    """
+
+    async def scenario() -> str:
+        port = await _refusing_port()
+        client = mqtt.RokiMqttClient(
+            APP_GUID, host="127.0.0.1", port=port, on_message=lambda *_: None
+        )
+        await client.async_start()
+        try:
+            with pytest.raises(mqtt.RokiMqttError) as caught:
+                # Ten seconds is the guard rail: the dial must not come near
+                # the twenty-second timeout it was given.
+                await asyncio.wait_for(
+                    client.async_wait_connected(20, give_up_after=2), 10
+                )
+        finally:
+            await client.async_stop()
+        return str(caught.value)
+
+    message = asyncio.run(scenario())
+    assert message != "MQTT connection timed out"
+    assert message.strip()
+
+
+def test_waiting_without_a_failure_budget_still_times_out():
+    """The old contract stays: publish waits for a reconnect within its own
+    timeout instead of failing on the first hiccup."""
+
+    async def scenario() -> str:
+        port = await _refusing_port()
+        client = mqtt.RokiMqttClient(
+            APP_GUID, host="127.0.0.1", port=port, on_message=lambda *_: None
+        )
+        await client.async_start()
+        try:
+            with pytest.raises(mqtt.RokiMqttError) as caught:
+                await client.async_wait_connected(0.3)
+        finally:
+            await client.async_stop()
+        return str(caught.value)
+
+    assert asyncio.run(scenario()) == "MQTT connection timed out"

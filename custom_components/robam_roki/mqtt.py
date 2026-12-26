@@ -261,6 +261,10 @@ class RokiMqttClient:
         self._write_lock = asyncio.Lock()
         self._last_rx = 0.0
         self._ping_task: asyncio.Task[None] | None = None
+        # Kept for callers that redial: the run loop swallows every connection
+        # error, so without these it can only be waited out, never reported.
+        self._last_error: str | None = None
+        self._failures = 0
 
     @property
     def connected(self) -> bool:
@@ -275,11 +279,30 @@ class RokiMqttClient:
             self._closing = False
             self._task = asyncio.create_task(self._async_run(), name="roki-mqtt")
 
-    async def async_wait_connected(self, timeout: float = 10.0) -> None:
-        try:
-            await asyncio.wait_for(self._connected.wait(), timeout)
-        except TimeoutError as err:
-            raise RokiMqttError("MQTT connection timed out") from err
+    async def async_wait_connected(
+        self, timeout: float = 10.0, *, give_up_after: int | None = None
+    ) -> None:
+        """Wait for the socket to come up.
+
+        ``give_up_after`` is for the caller that redials.  The run loop below
+        retries on its own and swallows every error, so a broker that refuses
+        the connection would otherwise burn the whole timeout before the
+        caller learns anything.  With a failure budget the wait ends as soon
+        as the client has failed that many times, and says why.
+        """
+        deadline = time.monotonic() + timeout
+        while not self._connected.is_set():
+            if give_up_after is not None and self._failures >= give_up_after:
+                raise RokiMqttError(
+                    self._last_error or "MQTT connection failed"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RokiMqttError("MQTT connection timed out")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._connected.wait(), min(remaining, 0.5)
+                )
 
     async def async_stop(self) -> None:
         self._closing = True
@@ -321,6 +344,8 @@ class RokiMqttClient:
             try:
                 await self._async_connect_once()
                 backoff = 2.0
+                self._last_error = None
+                self._failures = 0
                 self._connected.set()
                 _LOGGER.debug("ROKI MQTT connected to %s:%s", self.host, self.port)
                 self._ping_task = asyncio.create_task(self._async_ping())
@@ -328,6 +353,8 @@ class RokiMqttClient:
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - keep reconnecting
+                self._last_error = str(err) or err.__class__.__name__
+                self._failures += 1
                 _LOGGER.debug("ROKI MQTT connection problem: %s", err)
             finally:
                 self._connected.clear()
