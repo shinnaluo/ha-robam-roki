@@ -352,6 +352,55 @@ def test_subscribing_before_the_socket_is_up_just_remembers_the_topics():
     assert "roki/one" in client._topics
 
 
+def test_a_running_client_gets_the_topics_it_is_handed_later():
+    """A link that is already up must subscribe what it is handed afterwards.
+
+    ``add_topics`` only lands at the next dial, so a device handed back to a
+    live link -- which is exactly what the fallback does -- would never be
+    subscribed: its reports would go to a topic nobody listens on.
+    """
+    subscribes: list[bytes] = []
+
+    async def handler(reader, writer):
+        try:
+            while True:
+                packet_type, body = await _read_packet(reader)
+                if packet_type == 1:
+                    writer.write(b"\x20\x02\x00\x00")
+                elif packet_type == 8:
+                    subscribes.append(body)
+                    writer.write(b"\x90\x03\x00\x01\x00")
+                elif packet_type == 12:
+                    writer.write(b"\xd0\x00")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    async def scenario():
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        client = mqtt.RokiMqttClient(APP_GUID, host="127.0.0.1", port=port)
+        client.add_topics([mqtt.topic_for(DEVICE_GUID)])
+        await client.async_start()
+        await client.async_wait_connected(5)
+        await asyncio.sleep(0.1)
+        assert client.connected
+        await client.async_subscribe([mqtt.topic_for(DEVICE_GUID, broadcast=True)])
+        await asyncio.sleep(0.1)
+        await client.async_stop()
+        server.close()
+        await server.wait_closed()
+
+    asyncio.run(scenario())
+
+    assert len(subscribes) == 2
+    assert mqtt.topic_for(DEVICE_GUID).encode() in subscribes[0]
+    late = mqtt.topic_for(DEVICE_GUID, broadcast=True).encode()
+    assert late in subscribes[1]
+
+
 async def _hang_up(reader, writer):
     """Accept and drop the socket: enough to get a port nobody listens on."""
     writer.close()
