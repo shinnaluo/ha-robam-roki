@@ -445,6 +445,50 @@ def test_a_dial_gives_up_after_the_client_has_failed_twice():
     assert message.strip()
 
 
+def test_a_connection_that_gets_in_forgets_the_failures_before_it():
+    """The failure budget is per dial, not for the life of the client.
+
+    A link that already burned its two failures -- a broker restart, a Wi-Fi
+    blip -- and then gets in must not carry that count into the next redial:
+    ``async_wait_connected(give_up_after=2)`` would raise on its first round
+    trip, with the error of a failure that stopped being true hours ago, and
+    the hood would be parked on the vendor broker for that reason.
+    """
+
+    async def scenario() -> dict:
+        client = mqtt.RokiMqttClient(
+            APP_GUID, host="127.0.0.1", port=1883, on_message=lambda *_: None
+        )
+        # What the run loop leaves behind after two refused dials.
+        client._failures = 2  # noqa: SLF001
+        client._last_error = "connection refused"  # noqa: SLF001
+        seen: dict = {}
+
+        async def connect_once() -> None:
+            return None
+
+        async def read_loop() -> None:
+            # The socket came up: read what the loop published for its caller.
+            seen["connected"] = client.connected
+            seen["failures"] = client._failures  # noqa: SLF001
+            seen["error"] = client._last_error  # noqa: SLF001
+            client._closing = True  # noqa: SLF001
+            raise OSError("socket died")
+
+        client._async_connect_once = connect_once  # noqa: SLF001
+        client._async_read_loop = read_loop  # noqa: SLF001
+        await client.async_start()
+        task = client._task  # noqa: SLF001
+        assert task is not None
+        await task
+        return seen
+
+    seen = asyncio.run(scenario())
+    assert seen["connected"] is True
+    assert seen["failures"] == 0
+    assert seen["error"] is None
+
+
 def test_waiting_without_a_failure_budget_still_times_out():
     """The old contract stays: publish waits for a reconnect within its own
     timeout instead of failing on the first hiccup."""
