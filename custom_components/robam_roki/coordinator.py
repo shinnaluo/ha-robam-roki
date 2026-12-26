@@ -209,7 +209,11 @@ class _DeviceTransport:
             raise RokiApiError(
                 "Raw MQTT frames are not supported by REST devices"
             )
-        mqtt = getattr(coordinator, "_mqtt", None)
+        # The link this device is routed to, not whichever link is up: a hood
+        # whose DNS points at the LAN broker cannot be reached through the
+        # vendor one, and a raw frame published there would report success
+        # while nothing happens at the appliance.
+        mqtt = coordinator._link_for(self._device_id)
         if mqtt is None:
             raise RokiApiError("MQTT is not connected yet")
         from .devices.base import MAX_MQTT_BODY_BYTES

@@ -712,6 +712,45 @@ def test_a_command_falls_back_to_a_handed_link():
     ]
 
 
+# -- raw frames ----------------------------------------------------------
+
+
+def test_a_raw_frame_goes_to_the_link_the_device_is_routed_to():
+    """The raw-frame service must not talk through whichever link is up.
+
+    A LAN hood's DNS points at our broker, so a frame published on the vendor
+    link is accepted and dropped: the service reports success and nothing
+    happens at the appliance.  The frame also carries the app guid of the link
+    it is published on, so sending it on the wrong one is not cosmetic.
+    """
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    local = _RecordingMqtt()
+    cloud = _RecordingMqtt()
+    instance._mqtt_links = {MQTT_CLOUD: cloud, MQTT_LOCAL: local}
+    transport = coordinator_module._DeviceTransport(instance, HOOD)
+
+    asyncio.run(transport.async_send_frame(140, b"\x01\x02"))
+
+    assert [topic for topic, _payload in local.published] == [topic_for(HOOD)]
+    assert cloud.published == []
+    _topic, payload = local.published[0]
+    assert payload[17] == 140
+    assert payload[-2:] == b"\x01\x02"
+
+
+def test_a_raw_frame_for_a_local_device_without_its_link_is_refused():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    cloud = _RecordingMqtt()
+    instance._mqtt_links = {MQTT_CLOUD: cloud}
+    transport = coordinator_module._DeviceTransport(instance, HOOD)
+
+    with pytest.raises(coordinator_module.RokiApiError):
+        asyncio.run(transport.async_send_frame(140, b""))
+    assert cloud.published == []
+
+
 # -- diagnostics ---------------------------------------------------------
 
 
