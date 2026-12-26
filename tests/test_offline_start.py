@@ -233,6 +233,21 @@ def test_a_missing_app_guid_is_asked_for_when_the_cloud_answers():
     assert client.calls == ["app_guid"]
 
 
+def test_a_missing_user_id_is_asked_for_when_the_cloud_answers():
+    """A cached session can have a valid token and still be incomplete.
+
+    ``user_id`` was not always persisted, so an entry carried over from such a
+    version restores a working token without one.  Opening the account has to
+    finish that session before the first poll -- the cached start would
+    otherwise run with an empty id, and only the MQTT loop asks for it again
+    later, which is too late for anything that polls over REST.
+    """
+    client = _Client(user_id=None)
+    opened = _open(client)
+    assert opened.offline is False
+    assert client.calls == ["user"]
+
+
 def test_a_missing_app_guid_offline_is_a_cold_start_not_a_crash():
     client = _Client(
         app_guid=None,
