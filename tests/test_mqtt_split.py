@@ -795,3 +795,41 @@ def test_diagnostics_state_the_split_without_naming_devices():
 
 def test_diagnostics_survive_a_double_without_the_split():
     assert diagnostics_module._mqtt_transports(object()) == {}
+
+
+def test_the_dump_carries_the_split_and_survives_a_broken_summary():
+    """The export is what a user sends when one hood updates and another not.
+
+    Computing the two fields is not the same as putting them in the dump: the
+    README points a reader at mqtt_transports and mqtt_cloud_devices, so those
+    keys have to be wired in.  And one summary that raises must cost only that
+    summary -- an export that throws returns nothing at all.
+    """
+    instance = _make(
+        [_device(HOOD), _device(HOOD_TWO)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO]},
+    )
+    instance._local_devices = {HOOD}
+    instance._mqtt_links = {MQTT_LOCAL: _RecordingMqtt()}
+    instance._sse_connected = True
+    instance.data = {}
+    instance.entry.title = "13800000000"
+    instance.entry.runtime_data = types.SimpleNamespace(coordinator=instance)
+
+    def _boom() -> dict[str, Any]:
+        raise RuntimeError("polling summary broke")
+
+    instance.polling_summary = _boom
+
+    dump = asyncio.run(
+        diagnostics_module.async_get_config_entry_diagnostics(None, instance.entry)
+    )
+    reported = dump["coordinator"]
+    assert reported["mqtt_transports"] == {
+        "local": {"devices": 1, "connected": True},
+        "cloud": {"devices": 1, "connected": False},
+    }
+    pinned = reported["mqtt_cloud_devices"]
+    assert len(pinned) == 1
+    assert HOOD_TWO not in pinned[0]
+    assert reported["polling"] == {}
