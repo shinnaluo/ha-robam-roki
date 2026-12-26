@@ -25,6 +25,7 @@ from custom_components.robam_roki import coordinator as coordinator_module
 from custom_components.robam_roki import diagnostics as diagnostics_module
 from custom_components.robam_roki.coordinator import MQTT_CLOUD, MQTT_LOCAL
 from custom_components.robam_roki.mqtt import CMD_FAN_LIGHT, CMD_FAN_POLL, REPORT_FAN_STATUS
+from custom_components.robam_roki.mqtt import RokiMqttError
 from custom_components.robam_roki.mqtt import topic_for
 
 APP_GUID = "RKDRD000000000000"
@@ -465,6 +466,46 @@ def test_a_device_that_only_reports_is_confirmed_when_it_is_heard(monkeypatch):
     asyncio.run(scenario())
     assert instance._local_devices == {OVEN}
     assert mqtt.published == []
+
+
+class _RefusingMqtt(_RecordingMqtt):
+    """A link that took the connection but will not publish.
+
+    A broker can accept the socket and still refuse the frame -- an ACL on the
+    topic, a socket that died between the connect and the probe -- and that is
+    the LAN broker telling us nothing about the device either way.
+    """
+
+    async def async_publish(self, topic: str, payload: bytes) -> None:
+        self.published.append((topic, payload))
+        raise RokiMqttError("publish refused")
+
+
+def test_a_probe_survives_a_publish_that_the_broker_refuses(monkeypatch):
+    """A refused poll frame must not be read as "nothing is on the LAN".
+
+    Letting the error out of the probe hands it to the link loop, which treats
+    it as "the LAN broker is dead": it drops every confirmed device and goes
+    back to the vendor broker -- including a device that reported here a second
+    earlier.  Listening for a report has to outlive the failed question.
+    """
+    monkeypatch.setattr(coordinator_module, "LOCAL_PROBE_SECONDS", 0.5)
+    instance = _make([_device(HOOD), _device(OVEN, dc="RZKY")], options=LOCAL)
+    instance.observe_report = lambda *args, **kwargs: None
+    mqtt = _RefusingMqtt()
+    frame = OVEN.encode("ascii") + bytes([REPORT_FAN_STATUS]) + bytes([1, 2, 1, 0, 0])
+
+    async def scenario() -> None:
+        probing = asyncio.create_task(instance._async_probe_local(mqtt))
+        await asyncio.sleep(0.05)
+        instance._handle_mqtt_message(topic_for(OVEN), frame, transport=MQTT_LOCAL)
+        await probing
+
+    asyncio.run(scenario())
+    # The question never made it out, so only the oven -- which spoke up on its
+    # own -- is confirmed.
+    assert instance._local_devices == {OVEN}
+    assert [topic for topic, _payload in mqtt.published] == [topic_for(HOOD)]
 
 
 def test_a_report_on_the_vendor_link_is_not_evidence(monkeypatch):
