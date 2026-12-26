@@ -404,10 +404,24 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         return MQTT_LOCAL if guid in confirmed else MQTT_CLOUD
 
     def _link_for(self, guid: str) -> RokiMqttClient | None:
-        """The live link that can reach this device, if any."""
+        """The live link that can reach this device, if any.
+
+        A device is only reachable through the broker it is routed to.  Once
+        a hood has been heard on the LAN broker its DNS points there, so the
+        vendor broker cannot deliver a command to it any more: handing that
+        command to whatever link happens to be up -- the vendor link in a
+        mixed fleet, while the LAN link is being redialled -- would publish
+        it where nothing listens and still report success.  Say there is no
+        link instead, so the caller fails loudly and the state is not faked.
+        """
         links = self.__dict__.get("_mqtt_links") or {}
-        link = links.get(self._mqtt_transport(guid))
-        return link if link is not None else self._mqtt
+        transport = self._mqtt_transport(guid)
+        link = links.get(transport)
+        if link is not None:
+            return link
+        if transport == MQTT_LOCAL:
+            return None
+        return self._mqtt
 
     def mqtt_device_ids_for(self, transport: str) -> list[str]:
         """The MQTT devices whose broker is ``transport`` right now."""

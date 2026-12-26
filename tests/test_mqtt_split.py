@@ -570,6 +570,40 @@ def test_a_command_goes_to_the_link_that_owns_the_device():
     assert cloud.published == []
 
 
+def test_a_local_device_is_not_sent_through_the_vendor_link():
+    """A LAN hood sits behind our DNS; the vendor broker cannot reach it.
+
+    While the LAN link is being redialled the vendor link is the only one up,
+    and a command quietly published there would return success with nothing
+    happening at the hood.  A mixed fleet -- one hood on the LAN broker, one
+    still on the vendor -- is one broker restart away from exactly that.
+    """
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    cloud = _RecordingMqtt()
+    instance._mqtt_links = {MQTT_CLOUD: cloud}
+
+    assert instance._link_for(HOOD) is None
+    with pytest.raises(coordinator_module.RokiApiError):
+        asyncio.run(instance._async_mqtt_command(HOOD, CMD_FAN_LIGHT, on=True))
+    assert cloud.published == []
+
+
+def test_an_unproven_device_still_uses_the_link_that_is_up():
+    """The other direction is unchanged: a hood the probe has not confirmed may
+    still be reachable on the LAN broker, so a command tries it."""
+    instance = _make([_device(HOOD)], options=LOCAL)
+    local = _RecordingMqtt()
+    instance._mqtt_links = {MQTT_LOCAL: local}
+
+    assert instance._link_for(HOOD) is local
+    asyncio.run(instance._async_mqtt_command(HOOD, CMD_FAN_LIGHT, on=True))
+    assert [payload[17] for _topic, payload in local.published] == [
+        CMD_FAN_POLL,
+        CMD_FAN_LIGHT,
+    ]
+
+
 def test_a_command_without_a_link_is_refused():
     instance = _make([_device(HOOD)], options=LOCAL)
     with pytest.raises(coordinator_module.RokiApiError):
