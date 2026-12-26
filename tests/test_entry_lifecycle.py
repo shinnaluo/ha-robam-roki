@@ -18,6 +18,8 @@ import types
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 COMPONENT = (
     Path(__file__).resolve().parents[1] / "custom_components" / "robam_roki"
 )
@@ -281,3 +283,43 @@ def test_a_failed_unload_keeps_the_push_tasks_running() -> None:
 
     assert asyncio.run(init.async_unload_entry(hass, entry)) is False  # type: ignore[arg-type]
     assert coordinator.stopped == 0
+
+
+# -- opening the account ------------------------------------------------
+#
+# The mapping in async_setup_entry is the difference between "ask the user"
+# and "try again later": a refused login must raise ConfigEntryAuthFailed
+# (Home Assistant then starts reauth and keeps retrying on its own), while an
+# unreachable cloud must raise ConfigEntryNotReady.  Swapping them either
+# leaves a user with a changed password staring at a silent retry loop, or
+# turns a router reboot into a demand for credentials.
+
+
+def _open_harness(monkeypatch: Any, error: Exception) -> tuple[_Hass, _Entry]:
+    hass = _Hass(Path("/tmp"))
+    entry = _Entry()
+
+    async def _fail(_client: Any, _data: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(init, "async_open_account", _fail)
+    return hass, entry
+
+
+def test_a_refused_login_asks_the_user_to_sign_in_again(
+    monkeypatch: Any,
+) -> None:
+    hass, entry = _open_harness(monkeypatch, api.RokiAuthError("bad password"))
+
+    with pytest.raises(init.ConfigEntryAuthFailed):
+        asyncio.run(init.async_setup_entry(hass, entry))  # type: ignore[arg-type]
+
+
+def test_an_unreachable_cloud_is_a_retry_not_a_reauth(
+    monkeypatch: Any,
+) -> None:
+    """With no cache there is nothing to publish, so let HA back off."""
+    hass, entry = _open_harness(monkeypatch, api.RokiError("dns"))
+
+    with pytest.raises(init.ConfigEntryNotReady):
+        asyncio.run(init.async_setup_entry(hass, entry))  # type: ignore[arg-type]
