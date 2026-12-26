@@ -395,9 +395,33 @@ class _SubscribingMqtt(_RecordingMqtt):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.subscribed: set[str] = set()
+        self.calls: list[list[str]] = []
 
     async def async_subscribe(self, topics) -> None:
+        self.calls.append(sorted(topics))
         self.subscribed.update(topics)
+
+
+def test_a_fallback_with_nothing_to_hand_back_leaves_the_vendor_link_alone():
+    """The failure branch runs on every retry, usually with nothing confirmed.
+
+    An empty SUBSCRIBE is not a harmless no-op: the packet carries no topic
+    filter, brokers drop the connection over it, and the vendor link would be
+    torn down and redialled on every backoff step of a LAN outage.
+    """
+    instance = _make([_device(HOOD)], options=LOCAL)
+    cloud = _SubscribingMqtt()
+    instance._mqtt_links = {MQTT_CLOUD: cloud}
+    asyncio.run(instance._async_resubscribe_cloud([]))
+    assert cloud.calls == []
+
+
+def test_no_link_starts_while_the_entry_is_unloading():
+    """A stop mid-outage must not spawn a link into a torn-down hass."""
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._stopping = True
+    instance._ensure_cloud_link()
+    assert instance.hass.background == []
 
 
 def test_a_device_handed_back_is_subscribed_on_the_live_vendor_link(
