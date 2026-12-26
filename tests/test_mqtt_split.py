@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import json
 import time
 import types
 from typing import Any
@@ -791,6 +792,46 @@ def test_diagnostics_state_the_split_without_naming_devices():
 
     masked = diagnostics_module._masked_cloud_devices(instance.entry.options)
     assert masked and all(HOOD_TWO not in guid for guid in masked)
+
+
+def test_a_pin_that_cannot_be_masked_still_comes_out_redacted():
+    """Whatever ends up in the pin list must not reach the export as-is.
+
+    The list is stored in the config entry, so it can hold a value this
+    integration never wrote: a hand-edited .storage, or a device id left over
+    from an older version.  Masking keeps the first and last four characters,
+    which for a short value is the whole value -- so a value too short to mask
+    has to be replaced outright rather than masked into itself.  This also
+    pins the masking form itself: an entry that is neither the mask nor
+    REDACTED means the dump is echoing configuration.
+    """
+    instance = _make(
+        [_device(HOOD), _device(HOOD_TWO)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO, "12"]},
+    )
+    assert diagnostics_module._masked_cloud_devices(instance.entry.options) == [
+        "**REDACTED**",
+        "R822...0001",
+    ]
+
+    instance._sse_connected = True
+    instance._mqtt_links = {MQTT_LOCAL: _RecordingMqtt()}
+    instance.data = {}
+    instance.entry.title = "13800000000"
+    instance.entry.runtime_data = types.SimpleNamespace(coordinator=instance)
+    dump = asyncio.run(
+        diagnostics_module.async_get_config_entry_diagnostics(None, instance.entry)
+    )
+    pinned = dump["coordinator"]["mqtt_cloud_devices"]
+    assert pinned == ["**REDACTED**", "R822...0001"]
+    # The pin list also rides along inside the echoed options; the export masks
+    # every other guid, so this copy cannot be the raw one.
+    echoed = dump["entry"]["options"]
+    assert echoed["cloud_devices"] == ["R822...0001", "**REDACTED**"]
+    assert echoed["mqtt_host"] == "192.168.1.10"
+    text = json.dumps(dump)
+    assert HOOD_TWO not in text
+    assert '"12"' not in text
 
 
 def test_diagnostics_survive_a_double_without_the_split():

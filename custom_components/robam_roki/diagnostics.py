@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntry
 
 from .const import (
+    CONF_CLOUD_DEVICES,
     DEFAULT_MQTT_HOST,
     DEFAULT_MQTT_PORT,
     cloud_only_devices,
@@ -69,6 +70,29 @@ def _masked_cloud_devices(options: Any) -> list[str]:
     return [mask_guid(guid) or "unknown" for guid in sorted(cloud_only_devices(options))]
 
 
+def _options_for_dump(options: Any) -> dict[str, Any]:
+    """The options, with every raw guid in them masked first.
+
+    ``cloud_devices`` is stored the way the user pinned it, as raw guids.
+    Echoing the options as they are would put back exactly the values the rest
+    of this export masks (devices are emitted as ``guid_masked``), in the one
+    file users paste into public issues.  The list keeps its order and drops
+    the blank entries the config uses to mean "no pin".
+    """
+    cleaned = dict(options or {})
+    raw = cleaned.get(CONF_CLOUD_DEVICES)
+    if raw is None:
+        return redact_secrets(cleaned)
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = [item for item in raw if str(item or "").strip()]
+    else:
+        items = []
+    cleaned[CONF_CLOUD_DEVICES] = [mask_guid(str(item)) for item in items]
+    return redact_secrets(cleaned)
+
+
 def _sanitize_device_data(raw_device: dict[str, Any]) -> dict[str, Any]:
     """Sanitize raw device representation."""
     cleaned = dict(raw_device)
@@ -116,7 +140,7 @@ async def async_get_config_entry_diagnostics(
             "data": entry_data,
             # Same policy as ``data``: today the options hold no credentials,
             # but a future option that does must not slip out unmasked.
-            "options": redact_secrets(dict(entry.options)),
+            "options": _options_for_dump(entry.options),
         },
         "coordinator": {
             "sse_connected": coordinator._sse_connected,
