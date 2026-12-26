@@ -272,7 +272,8 @@
           "countdown_auto_off": "倒计时结束后自动关机（设备本身只会蜂鸣提醒）",
           "allow_unverified_controls": "允许未验证的控制（实验性）",
           "mqtt_host": "MQTT 服务器（留空＝官方云端）",
-          "mqtt_port": "MQTT 端口"
+          "mqtt_port": "MQTT 端口",
+          "cloud_devices": "保留在云端 broker 的设备"
         }
       },
       "learn": {

@@ -425,7 +425,9 @@ def test_start_push_tracks_long_running_loops_as_background_tasks():
     instance = _make_coordinator([MQTT_DEVICE, REST_DEVICE])
     instance.async_start_push()
     assert "robam_roki sse" in instance.hass.background
-    assert "robam_roki mqtt" in instance.hass.background
+    assert any(
+        name.startswith("robam_roki mqtt") for name in instance.hass.background
+    )
     assert instance.hass.foreground == 0
 
 
@@ -434,7 +436,14 @@ def test_start_push_is_idempotent():
     instance.async_start_push()
     instance.async_start_push()
     assert instance.hass.background.count("robam_roki sse") == 1
-    assert instance.hass.background.count("robam_roki mqtt") == 1
+    assert (
+        sum(
+            1
+            for name in instance.hass.background
+            if name.startswith("robam_roki mqtt")
+        )
+        == 1
+    )
 
 
 def test_coordinator_name_masks_the_account_phone():
@@ -1064,13 +1073,22 @@ class _DialingMqtt:
 
 
 @pytest.mark.parametrize(
-    ("options", "expected"),
+    ("options", "expected", "transport"),
     [
-        ({}, (const.DEFAULT_MQTT_HOST, const.DEFAULT_MQTT_PORT)),
-        ({const.CONF_MQTT_HOST: ""}, (const.DEFAULT_MQTT_HOST, const.DEFAULT_MQTT_PORT)),
+        (
+            {},
+            (const.DEFAULT_MQTT_HOST, const.DEFAULT_MQTT_PORT),
+            coordinator_module.MQTT_CLOUD,
+        ),
+        (
+            {const.CONF_MQTT_HOST: ""},
+            (const.DEFAULT_MQTT_HOST, const.DEFAULT_MQTT_PORT),
+            coordinator_module.MQTT_CLOUD,
+        ),
         (
             {const.CONF_MQTT_HOST: "192.168.1.10", const.CONF_MQTT_PORT: 1884},
             ("192.168.1.10", 1884),
+            coordinator_module.MQTT_LOCAL,
         ),
     ],
 )
@@ -1078,6 +1096,7 @@ def test_async_start_push_dials_the_configured_broker(
     monkeypatch: pytest.MonkeyPatch,
     options: dict[str, Any],
     expected: tuple[str, int],
+    transport: str,
 ) -> None:
     """The options reach the socket, not just the schema.
 
@@ -1097,7 +1116,7 @@ def test_async_start_push_dials_the_configured_broker(
     monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
 
     async def _scenario() -> None:
-        task = asyncio.create_task(instance._mqtt_loop())
+        task = asyncio.create_task(instance._mqtt_loop(transport))
         for _ in range(100):
             await asyncio.sleep(0.01)
             if dialled:
@@ -1177,7 +1196,7 @@ def test_the_local_broker_is_announced_once_however_often_the_loop_retries(
     monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
 
     async def _scenario() -> None:
-        task = asyncio.create_task(instance._mqtt_loop())
+        task = asyncio.create_task(instance._mqtt_loop(coordinator_module.MQTT_LOCAL))
         for _ in range(500):
             await real_sleep(0)
             if len(dialled) >= 3:
@@ -1230,7 +1249,7 @@ def test_an_unreachable_broker_is_reported_once_at_warning(
     monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
 
     async def _scenario() -> None:
-        task = asyncio.create_task(instance._mqtt_loop())
+        task = asyncio.create_task(instance._mqtt_loop(coordinator_module.MQTT_LOCAL))
         for _ in range(500):
             await real_sleep(0)
             if len(dialled) >= 3:
@@ -1307,7 +1326,9 @@ def test_a_failure_after_a_working_connection_is_reported_again(
     """
     _FlakyMqtt.pattern = (False, True)
     _FlakyMqtt.attempts = 0
-    instance = _make_coordinator([MQTT_DEVICE])
+    instance = _make_coordinator(
+        [MQTT_DEVICE], options={const.CONF_MQTT_HOST: "192.168.1.10"}
+    )
     dialled: list[_FlakyMqtt] = []
 
     def _factory(app_guid: str, *, host: str, port: int, on_message=None):
@@ -1324,7 +1345,7 @@ def test_a_failure_after_a_working_connection_is_reported_again(
     monkeypatch.setattr(coordinator_module, "RokiMqttClient", _factory)
 
     async def _scenario() -> None:
-        task = asyncio.create_task(instance._mqtt_loop())
+        task = asyncio.create_task(instance._mqtt_loop(coordinator_module.MQTT_LOCAL))
         for _ in range(500):
             await real_sleep(0)
             if len(dialled) >= 3:

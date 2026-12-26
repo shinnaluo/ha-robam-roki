@@ -8,7 +8,12 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntry
 
-from .const import DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT, mqtt_endpoint
+from .const import (
+    DEFAULT_MQTT_HOST,
+    DEFAULT_MQTT_PORT,
+    cloud_only_devices,
+    mqtt_endpoint,
+)
 from .coordinator import RokiCoordinator, mask_phone
 from .redact import REDACTED, SENSITIVE_KEYS, mask_guid, redact_secrets
 
@@ -32,6 +37,36 @@ def _polling_summary(coordinator: Any) -> dict[str, Any]:
         return dict(summary())
     except Exception:  # noqa: BLE001 - diagnostics must never fail the export
         return {}
+
+
+def _mqtt_transports(coordinator: Any) -> dict[str, Any]:
+    """How the MQTT devices are split between the LAN and vendor brokers.
+
+    A fleet can be in two places at once: some hoods answer on the LAN broker,
+    the rest still talk to the vendor.  Which is which is the first thing to
+    check when one hood updates and another does not, so the dump states it per
+    broker without naming the devices.
+    """
+    devices_for = getattr(coordinator, "mqtt_device_ids_for", None)
+    if not callable(devices_for):
+        return {}
+    links = getattr(coordinator, "_mqtt_links", None) or {}
+    summary: dict[str, Any] = {}
+    for transport in ("local", "cloud"):
+        try:
+            devices = list(devices_for(transport))
+        except Exception:  # noqa: BLE001 - diagnostics must never fail the export
+            devices = []
+        summary[transport] = {
+            "devices": len(devices),
+            "connected": transport in links,
+        }
+    return summary
+
+
+def _masked_cloud_devices(options: Any) -> list[str]:
+    """The pinned-to-vendor list, with the guids masked like everywhere else."""
+    return [mask_guid(guid) or "unknown" for guid in sorted(cloud_only_devices(options))]
 
 
 def _sanitize_device_data(raw_device: dict[str, Any]) -> dict[str, Any]:
@@ -97,6 +132,10 @@ async def async_get_config_entry_diagnostics(
             "cold_start_offline": bool(
                 getattr(coordinator, "cold_start_offline", False)
             ),
+            # Which broker each half of an MQTT fleet is on right now, and the
+            # list of devices the user pinned to the vendor broker.
+            "mqtt_transports": _mqtt_transports(coordinator),
+            "mqtt_cloud_devices": _masked_cloud_devices(entry.options),
             "polling": _polling_summary(coordinator),
             "data": sanitized_coordinator_data,
         },

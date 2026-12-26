@@ -1,0 +1,470 @@
+"""A fleet split between the LAN broker and the vendor broker.
+
+The integration used to dial one broker for every MQTT device, because one
+broker was the whole story.  Two are: a hood whose DNS points the vendor name
+at the LAN broker talks to that one, another hood in the same account still
+goes to the vendor, and a device reached over the cloud API never touches MQTT
+at all.  What is tested here is the routing -- which broker a device ends up
+on, what each link subscribes and polls, and that a device only moves once the
+LAN broker has actually answered for it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import time
+import types
+from typing import Any
+
+import pytest
+
+from custom_components.robam_roki import const
+from custom_components.robam_roki import coordinator as coordinator_module
+from custom_components.robam_roki import diagnostics as diagnostics_module
+from custom_components.robam_roki.coordinator import MQTT_CLOUD, MQTT_LOCAL
+from custom_components.robam_roki.mqtt import CMD_FAN_LIGHT, CMD_FAN_POLL, REPORT_FAN_STATUS
+from custom_components.robam_roki.mqtt import topic_for
+
+APP_GUID = "RKDRD000000000000"
+HOOD = "R8229000000000000"
+HOOD_TWO = "R8229000000000001"
+OVEN = "RZKY0000000000000"
+REST_HOOD = "R9700abcdef01234"
+
+LOCAL = {const.CONF_MQTT_HOST: "192.168.1.10"}
+
+
+def _device(guid: str, dc: str = "RYYJ", source: int = 0) -> dict[str, Any]:
+    return {
+        "guid": guid,
+        "name": f"device {guid[:5]}",
+        "dc": dc,
+        "dt": "R8229",
+        "deviceSource": source,
+    }
+
+
+class _Hass:
+    """Records the background tasks the coordinator asks for."""
+
+    def __init__(self) -> None:
+        self.background: list[str] = []
+        self.tasks: list[Any] = []
+
+    def async_create_task(self, coro):
+        coro.close()
+        return types.SimpleNamespace(done=lambda: False)
+
+    def async_create_background_task(self, coro, name, eager_start=True):
+        coro.close()
+        task = types.SimpleNamespace(name=name, cancelled=False)
+        task.cancel = lambda: setattr(task, "cancelled", True)
+        self.background.append(name)
+        self.tasks.append(task)
+        return task
+
+
+class _Client:
+    user_id = "user-1"
+    access_token = "token"
+
+    async def async_get_devices(self):
+        return []
+
+
+def _make(devices, options: dict[str, Any] | None = None):
+    instance = object.__new__(coordinator_module.RokiCoordinator)
+    instance.entry = types.SimpleNamespace(
+        options=dict(options or {}), data={}, entry_id="test"
+    )
+    instance.client = _Client()
+    instance.devices = devices
+    instance.update_interval = datetime.timedelta(seconds=30)
+    instance.hass = _Hass()
+    instance.enable_sse = True
+    instance._sse_task = None
+    instance._stopping = False
+    instance._last_seen = {}
+    instance._local_devices = set()
+    instance._local_seen = {}
+    instance._mqtt_links = {}
+    instance._mqtt_tasks = {}
+    instance._mqtt_connected = False
+    instance._no_poll_categories = set()
+    return instance
+
+
+class _RecordingMqtt:
+    """A link that records what was published through it."""
+
+    def __init__(self, app_guid: str = APP_GUID, on_publish=None) -> None:
+        self.app_guid = app_guid
+        self.connected = True
+        self.published: list[tuple[str, bytes]] = []
+        self._on_publish = on_publish
+
+    async def async_publish(self, topic: str, payload: bytes) -> None:
+        self.published.append((topic, payload))
+        if self._on_publish is not None:
+            self._on_publish(topic, payload)
+
+    async def async_stop(self) -> None:
+        self.connected = False
+
+
+# -- the option surface --------------------------------------------------
+
+
+def test_a_blank_option_means_no_cloud_pin():
+    assert const.cloud_only_devices({}) == frozenset()
+    assert const.cloud_only_devices(None) == frozenset()
+    assert const.cloud_only_devices({const.CONF_CLOUD_DEVICES: []}) == frozenset()
+
+
+def test_the_pin_list_tolerates_the_shapes_a_stored_option_takes():
+    assert const.cloud_only_devices({const.CONF_CLOUD_DEVICES: [HOOD]}) == {HOOD}
+    assert const.cloud_only_devices({const.CONF_CLOUD_DEVICES: HOOD}) == {HOOD}
+    assert const.cloud_only_devices(
+        {const.CONF_CLOUD_DEVICES: ["", "  ", HOOD]}
+    ) == {HOOD}
+    assert const.cloud_only_devices({const.CONF_CLOUD_DEVICES: 5}) == frozenset()
+
+
+def test_only_a_broker_other_than_the_vendor_one_counts_as_local():
+    assert const.local_broker_configured({}) is False
+    assert const.local_broker_configured({const.CONF_MQTT_HOST: ""}) is False
+    assert const.local_broker_configured({const.CONF_MQTT_HOST: "192.168.1.10"}) is True
+    # A port override alone is still a different endpoint.
+    assert const.local_broker_configured({const.CONF_MQTT_PORT: 1884}) is True
+
+
+def test_a_pinned_device_is_not_allowed_on_the_lan_broker():
+    options = {**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO]}
+    assert const.may_use_local_broker(options, HOOD) is True
+    assert const.may_use_local_broker(options, HOOD_TWO) is False
+    # Without a LAN broker nobody may use one.
+    assert const.may_use_local_broker({}, HOOD) is False
+
+
+# -- which broker a device is on -----------------------------------------
+
+
+def test_configuring_a_lan_broker_does_not_move_a_device_by_itself():
+    """The option says where a broker is, not that a hood answers there."""
+    instance = _make([_device(HOOD)], options=LOCAL)
+    assert instance._mqtt_transport(HOOD) == MQTT_CLOUD
+    assert instance.mqtt_device_ids_for(MQTT_CLOUD) == [HOOD]
+    assert instance.mqtt_device_ids_for(MQTT_LOCAL) == []
+
+
+def test_a_device_that_answered_on_the_lan_broker_moves_over():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    assert instance._mqtt_transport(HOOD) == MQTT_LOCAL
+    assert instance.mqtt_device_ids_for(MQTT_LOCAL) == [HOOD]
+    assert instance.mqtt_device_ids_for(MQTT_CLOUD) == []
+
+
+def test_a_pinned_device_stays_on_the_vendor_broker():
+    instance = _make(
+        [_device(HOOD), _device(HOOD_TWO)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO]},
+    )
+    instance._local_devices = {HOOD, HOOD_TWO}
+    assert instance._mqtt_transport(HOOD) == MQTT_LOCAL
+    assert instance._mqtt_transport(HOOD_TWO) == MQTT_CLOUD
+
+
+def test_a_rest_device_is_never_on_an_mqtt_link():
+    instance = _make([_device(REST_HOOD, source=1)], options=LOCAL)
+    instance._local_devices = {REST_HOOD}
+    assert instance._mqtt_transport(REST_HOOD) == MQTT_CLOUD
+    assert instance.mqtt_device_ids_for(MQTT_LOCAL) == []
+
+
+# -- which links are started ---------------------------------------------
+
+
+def test_no_lan_broker_means_one_link():
+    instance = _make([_device(HOOD)])
+    assert instance._wanted_transports() == [MQTT_CLOUD]
+
+
+def test_a_lan_broker_plus_an_unproven_device_wants_both_links():
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+    assert instance._wanted_transports() == [MQTT_LOCAL, MQTT_CLOUD]
+
+
+def test_a_fully_pinned_fleet_never_opens_the_lan_link():
+    instance = _make(
+        [_device(HOOD)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD]},
+    )
+    assert instance._wanted_transports() == [MQTT_CLOUD]
+
+
+def test_a_rest_only_entry_wants_no_mqtt_link():
+    instance = _make([_device(REST_HOOD, source=1)], options=LOCAL)
+    assert instance._wanted_transports() == []
+
+
+def test_start_push_opens_the_vendor_link_first():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance.async_start_push()
+    assert instance.hass.background == [
+        "robam_roki mqtt cloud",
+        "robam_roki mqtt local",
+    ]
+
+
+def test_the_vendor_link_is_started_on_demand():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    instance._ensure_cloud_link()
+    assert instance.hass.background == []
+    instance._local_devices = set()
+    instance._ensure_cloud_link()
+    assert instance.hass.background == ["robam_roki mqtt cloud"]
+    instance._ensure_cloud_link()
+    assert instance.hass.background == ["robam_roki mqtt cloud"]
+
+
+def test_the_vendor_link_is_dropped_once_every_device_is_local():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    task = types.SimpleNamespace(cancelled=False)
+    task.cancel = lambda: setattr(task, "cancelled", True)
+    instance._mqtt_tasks = {MQTT_CLOUD: task}
+    instance._prune_unused_links()
+    assert task.cancelled is True
+
+
+def test_the_vendor_link_survives_while_a_device_still_needs_it():
+    instance = _make(
+        [_device(HOOD), _device(HOOD_TWO)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO]},
+    )
+    instance._local_devices = {HOOD}
+    task = types.SimpleNamespace(cancelled=False)
+    task.cancel = lambda: setattr(task, "cancelled", True)
+    instance._mqtt_tasks = {MQTT_CLOUD: task}
+    instance._prune_unused_links()
+    assert task.cancelled is False
+
+
+# -- subscriptions -------------------------------------------------------
+
+
+def test_the_lan_link_subscribes_the_candidates_it_has_to_prove():
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    local_topics = instance._topics_for(MQTT_LOCAL, APP_GUID)
+    # The proven device and the unproven one both belong on the LAN link: the
+    # unproven one has to be heard before it can be moved.
+    assert topic_for(HOOD) in local_topics
+    assert topic_for(HOOD_TWO) in local_topics
+    assert topic_for(APP_GUID) in local_topics
+    assert topic_for(HOOD, broadcast=True) in local_topics
+
+
+def test_a_pinned_device_is_not_subscribed_on_the_lan_link():
+    instance = _make(
+        [_device(HOOD), _device(HOOD_TWO)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO]},
+    )
+    local_topics = instance._topics_for(MQTT_LOCAL, APP_GUID)
+    assert topic_for(HOOD) in local_topics
+    assert topic_for(HOOD_TWO) not in local_topics
+
+
+def test_the_vendor_link_keeps_the_devices_that_are_not_proven_local():
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    cloud_topics = instance._topics_for(MQTT_CLOUD, APP_GUID)
+    assert topic_for(HOOD_TWO) in cloud_topics
+    assert topic_for(HOOD) not in cloud_topics
+
+
+# -- the probe -----------------------------------------------------------
+
+
+def test_the_probe_promotes_only_the_device_that_answered(monkeypatch):
+    # One device never answers, so the probe waits out its window: keep it
+    # short instead of spending the real eight seconds.
+    monkeypatch.setattr(coordinator_module, "LOCAL_PROBE_SECONDS", 0.05)
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+
+    def _answer(topic: str, payload: bytes) -> None:
+        if topic == topic_for(HOOD):
+            instance._local_seen[HOOD] = time.time() + 1
+
+    mqtt = _RecordingMqtt(on_publish=_answer)
+    asyncio.run(instance._async_probe_local(mqtt))
+
+    assert instance._local_devices == {HOOD}
+    assert instance._mqtt_transport(HOOD) == MQTT_LOCAL
+    assert instance._mqtt_transport(HOOD_TWO) == MQTT_CLOUD
+    # And the probe really asked: one poll frame per candidate, nothing else.
+    assert [topic for topic, _payload in mqtt.published] == [
+        topic_for(HOOD),
+        topic_for(HOOD_TWO),
+    ]
+    assert all(
+        payload[17] == CMD_FAN_POLL for _topic, payload in mqtt.published
+    )
+
+
+def test_a_pinned_device_is_not_probed(monkeypatch):
+    monkeypatch.setattr(coordinator_module, "LOCAL_PROBE_SECONDS", 0.05)
+    instance = _make(
+        [_device(HOOD), _device(HOOD_TWO)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO]},
+    )
+    mqtt = _RecordingMqtt()
+    asyncio.run(instance._async_probe_local(mqtt))
+    assert [topic for topic, _payload in mqtt.published] == [topic_for(HOOD)]
+
+
+def test_a_device_without_a_fan_frame_is_not_probed(monkeypatch, caplog):
+    """An oven on MQTT has no poll frame; sending it a hood poll is noise."""
+    monkeypatch.setattr(coordinator_module, "LOCAL_PROBE_SECONDS", 0.05)
+    instance = _make([_device(OVEN, dc="RZKY")], options=LOCAL)
+    mqtt = _RecordingMqtt()
+    with caplog.at_level("INFO"):
+        asyncio.run(instance._async_probe_local(mqtt))
+        asyncio.run(instance._async_probe_local(mqtt))
+    assert mqtt.published == []
+    assert instance._local_devices == set()
+    lines = [r.getMessage() for r in caplog.records if "No poll frame" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "RZKY" in lines[0]
+
+
+def test_the_probe_leaves_a_device_alone_once_it_is_confirmed():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    mqtt = _RecordingMqtt()
+    asyncio.run(instance._async_probe_local(mqtt))
+    assert mqtt.published == []
+
+
+def test_a_device_that_only_reports_is_confirmed_when_it_is_heard(monkeypatch):
+    """An oven has no poll frame; being heard on the LAN link is the answer."""
+    monkeypatch.setattr(coordinator_module, "LOCAL_PROBE_SECONDS", 0.5)
+    instance = _make([_device(OVEN, dc="RZKY")], options=LOCAL)
+    instance.observe_report = lambda *args, **kwargs: None
+    mqtt = _RecordingMqtt()
+    frame = OVEN.encode("ascii") + bytes([REPORT_FAN_STATUS]) + bytes([1, 2, 1, 0, 0])
+
+    async def scenario() -> None:
+        probing = asyncio.create_task(instance._async_probe_local(mqtt))
+        await asyncio.sleep(0.05)
+        instance._handle_mqtt_message(topic_for(OVEN), frame, transport=MQTT_LOCAL)
+        await probing
+
+    asyncio.run(scenario())
+    assert instance._local_devices == {OVEN}
+    assert mqtt.published == []
+
+
+def test_a_report_on_the_vendor_link_is_not_evidence(monkeypatch):
+    monkeypatch.setattr(coordinator_module, "LOCAL_PROBE_SECONDS", 0.5)
+    instance = _make([_device(OVEN, dc="RZKY")], options=LOCAL)
+    instance.observe_report = lambda *args, **kwargs: None
+    mqtt = _RecordingMqtt()
+    frame = OVEN.encode("ascii") + bytes([REPORT_FAN_STATUS]) + bytes([1, 2, 1, 0, 0])
+
+    async def scenario() -> None:
+        probing = asyncio.create_task(instance._async_probe_local(mqtt))
+        await asyncio.sleep(0.05)
+        instance._handle_mqtt_message(topic_for(OVEN), frame, transport=MQTT_CLOUD)
+        await probing
+
+    asyncio.run(scenario())
+    assert instance._local_devices == set()
+    # The report still counts as a sign of life on the vendor link.
+    assert OVEN in instance._last_seen
+
+
+# -- polling -------------------------------------------------------------
+
+
+def test_the_poll_only_asks_the_devices_on_that_link():
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    local = _RecordingMqtt()
+    cloud = _RecordingMqtt()
+    asyncio.run(instance._async_mqtt_poll(local, MQTT_LOCAL))
+    asyncio.run(instance._async_mqtt_poll(cloud, MQTT_CLOUD))
+    assert [topic for topic, _payload in local.published] == [topic_for(HOOD)]
+    assert [topic for topic, _payload in cloud.published] == [topic_for(HOOD_TWO)]
+
+
+def test_the_poll_skips_a_device_that_does_not_speak_the_fan_protocol():
+    instance = _make([_device(OVEN, dc="RZKY")], options=LOCAL)
+    instance._local_devices = {OVEN}
+    local = _RecordingMqtt()
+    asyncio.run(instance._async_mqtt_poll(local, MQTT_LOCAL))
+    assert local.published == []
+
+
+# -- commands ------------------------------------------------------------
+
+
+def test_a_command_goes_to_the_link_that_owns_the_device():
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    local = _RecordingMqtt()
+    cloud = _RecordingMqtt()
+    instance._mqtt_links = {MQTT_LOCAL: local, MQTT_CLOUD: cloud}
+
+    assert instance._link_for(HOOD) is local
+    assert instance._link_for(HOOD_TWO) is cloud
+
+    asyncio.run(instance._async_mqtt_command(HOOD, CMD_FAN_LIGHT, on=True))
+    assert [payload[17] for _topic, payload in local.published] == [
+        CMD_FAN_POLL,
+        CMD_FAN_LIGHT,
+    ]
+    assert cloud.published == []
+
+
+def test_a_command_without_a_link_is_refused():
+    instance = _make([_device(HOOD)], options=LOCAL)
+    with pytest.raises(coordinator_module.RokiApiError):
+        asyncio.run(instance._async_mqtt_command(HOOD, CMD_FAN_LIGHT, on=True))
+
+
+def test_a_command_falls_back_to_a_handed_link():
+    """A coordinator built by a test, or before the split, still works."""
+    instance = _make([_device(HOOD)])
+    recording = _RecordingMqtt()
+    instance._mqtt = recording
+    asyncio.run(instance._async_mqtt_command(HOOD, CMD_FAN_LIGHT, on=True))
+    assert [payload[17] for _topic, payload in recording.published] == [
+        CMD_FAN_POLL,
+        CMD_FAN_LIGHT,
+    ]
+
+
+# -- diagnostics ---------------------------------------------------------
+
+
+def test_diagnostics_state_the_split_without_naming_devices():
+    instance = _make(
+        [_device(HOOD), _device(HOOD_TWO)],
+        options={**LOCAL, const.CONF_CLOUD_DEVICES: [HOOD_TWO]},
+    )
+    instance._local_devices = {HOOD}
+    instance._mqtt_links = {MQTT_LOCAL: _RecordingMqtt()}
+    summary = diagnostics_module._mqtt_transports(instance)
+    assert summary["local"] == {"devices": 1, "connected": True}
+    assert summary["cloud"] == {"devices": 1, "connected": False}
+
+    masked = diagnostics_module._masked_cloud_devices(instance.entry.options)
+    assert masked and all(HOOD_TWO not in guid for guid in masked)
+
+
+def test_diagnostics_survive_a_double_without_the_split():
+    assert diagnostics_module._mqtt_transports(object()) == {}

@@ -272,7 +272,8 @@
           "countdown_auto_off": "Turn the hood off when the countdown ends (the appliance itself only beeps)",
           "allow_unverified_controls": "Allow unverified controls (experimental)",
           "mqtt_host": "MQTT broker (blank = vendor cloud)",
-          "mqtt_port": "MQTT port"
+          "mqtt_port": "MQTT port",
+          "cloud_devices": "Keep on the vendor broker"
         }
       },
       "learn": {

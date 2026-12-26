@@ -87,6 +87,49 @@ def mqtt_is_local(options: Mapping[str, Any] | None = None) -> bool:
     """Whether the MQTT data plane was redirected away from the vendor host."""
     return mqtt_endpoint(options)[0] != DEFAULT_MQTT_HOST
 
+def local_broker_configured(options: Mapping[str, Any] | None = None) -> bool:
+    """Whether the options name a broker other than the vendor one."""
+    return mqtt_endpoint(options) != (DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT)
+
+
+# -- choosing a broker per device -----------------------------------------
+# Two brokers can be in play at once: a hood whose DNS was redirected talks to
+# a broker on the LAN, another hood still dials the vendor, and a device
+# reached over the cloud HTTPS API never touches MQTT at all.  So each MQTT
+# device picks its broker on its own.  ``CONF_CLOUD_DEVICES`` is the escape
+# hatch -- the devices the user pinned to the vendor broker, for a hood whose
+# local path does not work; everything else is probed on the LAN broker when
+# one is configured, and stays on the vendor broker when the probe is not
+# answered.
+CONF_CLOUD_DEVICES = "cloud_devices"
+
+#: How long the probe waits for a device to answer a poll on the LAN broker
+#: before it is left on the vendor broker.
+LOCAL_PROBE_SECONDS = 8.0
+
+
+def cloud_only_devices(
+    options: Mapping[str, Any] | None = None,
+) -> frozenset[str]:
+    """The devices the user pinned to the vendor broker."""
+    raw = (options or {}).get(CONF_CLOUD_DEVICES)
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(
+        str(item).strip() for item in raw if str(item or "").strip()
+    )
+
+
+def may_use_local_broker(
+    options: Mapping[str, Any] | None, guid: str
+) -> bool:
+    """Whether this device is allowed to talk to the configured LAN broker."""
+    if str(guid) in cloud_only_devices(options):
+        return False
+    return local_broker_configured(options)
+
 # Countdown range in minutes.  The protocol carries FanTime as one unsigned
 # byte, so 255 is the ceiling; the app's hour+minute picker tops out at
 # 3 h 59 min (239), and 240 is used here to land on a round four hours.

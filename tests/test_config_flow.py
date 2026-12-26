@@ -845,6 +845,66 @@ def test_a_blank_broker_host_keeps_the_vendor_broker(tmp_path: Path) -> None:
     assert "mqtt_host" not in result["data"]
 
 
+REST_DEVICE = {
+    "guid": "R9700abcdef01234",
+    "name": "新风机",
+    "dt": "R9700",
+    "deviceSource": 1,
+}
+
+
+def test_the_cloud_pin_is_offered_only_for_mqtt_devices(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(
+        tmp_path, data={"devices": [dict(DEVICE), dict(REST_DEVICE)]}
+    )
+    result = _run(flow.async_step_general())
+    fields = {field["name"]: field for field in to_field_list(result["data_schema"])}
+    field = fields["cloud_devices"]
+    assert field["type"] == "multi_select"
+    # A REST/SSE device has no MQTT link to pin, so it is not an option.
+    assert list(field["options"]) == [DEVICE["guid"]]
+    assert field["default"] == []
+
+
+def test_an_entry_without_mqtt_devices_has_no_cloud_pin(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(tmp_path, data={"devices": [dict(REST_DEVICE)]})
+    result = _run(flow.async_step_general())
+    assert "cloud_devices" not in _field_names(result["data_schema"])
+
+
+def test_the_cloud_pin_shows_what_was_saved(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(
+        tmp_path,
+        data={"devices": [dict(DEVICE)]},
+        options={"cloud_devices": [DEVICE["guid"]]},
+    )
+    result = _run(flow.async_step_general())
+    fields = {field["name"]: field for field in to_field_list(result["data_schema"])}
+    assert fields["cloud_devices"]["default"] == [DEVICE["guid"]]
+
+
+def test_saving_the_cloud_pin_keeps_only_guids(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(tmp_path, data={"devices": [dict(DEVICE)]})
+    result = _run(
+        flow.async_step_general(
+            {"scan_interval": 60, "cloud_devices": [DEVICE["guid"]]}
+        )
+    )
+    assert result["type"] == "create_entry"
+    assert result["data"]["cloud_devices"] == [DEVICE["guid"]]
+
+
+def test_clearing_the_cloud_pin_drops_the_option(tmp_path: Path) -> None:
+    flow, _, _ = _options_flow(
+        tmp_path,
+        data={"devices": [dict(DEVICE)]},
+        options={"cloud_devices": [DEVICE["guid"]]},
+    )
+    result = _run(flow.async_step_general({"scan_interval": 60, "cloud_devices": []}))
+    assert result["type"] == "create_entry"
+    assert "cloud_devices" not in result["data"]
+
+
 def test_a_pasted_url_is_rejected_instead_of_reinterpreted(tmp_path: Path) -> None:
     flow, _, _ = _options_flow(tmp_path)
     result = _run(

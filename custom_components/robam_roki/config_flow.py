@@ -24,6 +24,7 @@ from .const import (
     CONF_APP_GUID,
     CONF_COUNTDOWN_AUTO_OFF,
     CONF_DEVICE_TOKEN,
+    CONF_CLOUD_DEVICES,
     CONF_DEVICES,
     CONF_ENABLE_SSE,
     CONF_LEVELS,
@@ -455,13 +456,23 @@ class RobamRokiOptionsFlow(OptionsFlow):
                     data[CONF_MQTT_HOST] = normalize_mqtt_host(raw_host)
                 else:
                     data.pop(CONF_MQTT_HOST, None)
+                pinned = [
+                    str(guid)
+                    for guid in user_input.get(CONF_CLOUD_DEVICES) or []
+                    if str(guid).strip()
+                ]
+                # The vendor-broker pin is a list of guids; an empty
+                # picker means "no pin", not "a pin with nothing in it".
+                if pinned:
+                    data[CONF_CLOUD_DEVICES] = pinned
+                else:
+                    data.pop(CONF_CLOUD_DEVICES, None)
                 return self.async_create_entry(title="", data=data)
 
         options = self._options()
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    CONF_LEVELS,
+        fields: dict[Any, Any] = {
+            vol.Optional(
+                CONF_LEVELS,
                     default=options.get(CONF_LEVELS, DEFAULT_LEVELS_TEXT),
                 ): str,
                 vol.Optional(
@@ -507,8 +518,24 @@ class RobamRokiOptionsFlow(OptionsFlow):
                     CONF_MQTT_PORT,
                     default=int(options.get(CONF_MQTT_PORT) or DEFAULT_MQTT_PORT),
                 ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
-            }
-        )
+        }
+        # Two brokers can be in play at once and the probe decides per
+        # device, so the only thing a user has to be able to say is which
+        # hoods must stay on the vendor broker: nothing can detect a hood
+        # whose local path silently misbehaves.
+        mqtt_devices = self._mqtt_device_choices()
+        if mqtt_devices:
+            fields[
+                vol.Optional(
+                    CONF_CLOUD_DEVICES,
+                    default=[
+                        str(guid)
+                        for guid in options.get(CONF_CLOUD_DEVICES) or []
+                        if str(guid) in mqtt_devices
+                    ],
+                )
+            ] = cv.multi_select(mqtt_devices)
+        schema = vol.Schema(fields)
         return self.async_show_form(
             step_id="general", data_schema=schema, errors=errors
         )
@@ -914,6 +941,21 @@ class RobamRokiOptionsFlow(OptionsFlow):
             return False
         await reload(getattr(entry, "entry_id", ""))
         return True
+
+    def _mqtt_device_choices(self) -> dict[str, str]:
+        """The devices that speak MQTT, as a multi-select map."""
+        entry = self._entry()
+        devices = list(getattr(entry, "data", {}).get(CONF_DEVICES) or [])
+        choices: dict[str, str] = {}
+        for device in devices:
+            if str(device.get("deviceSource")) == "1":
+                continue
+            guid = str(device.get("guid") or "")
+            if not guid:
+                continue
+            name = str(device.get("name") or guid)
+            choices[guid] = f"{name} ({guid[:5]})"
+        return choices
 
     def _coordinator(self) -> Any | None:
         """The coordinator of the entry this options flow belongs to."""

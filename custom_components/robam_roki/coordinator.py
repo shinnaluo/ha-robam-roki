@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import re
 import time
@@ -54,9 +55,11 @@ from .const import (
     IDLE_POLL_STRETCH_PLAIN,
     IDLE_POLL_STRETCH_SSE,
     IDLE_WORK_STATUSES,
+    LOCAL_PROBE_SECONDS,
     MAX_COUNTDOWN_MINUTES,
     MQTT_POLL_SECONDS,
     OFFLINE_AFTER_POLLS,
+    may_use_local_broker,
     mqtt_endpoint,
 )
 from . import learn
@@ -92,6 +95,16 @@ _MQTT_PROPERTY_COMMANDS: dict[str, int] = {
     "working_status": CMD_FAN_STATUS,
     "light_status": CMD_FAN_LIGHT,
 }
+
+#: The two brokers a device can be reached through.  ``local`` is the LAN
+#: broker named in the options; ``cloud`` is always the vendor's.
+MQTT_LOCAL = "local"
+MQTT_CLOUD = "cloud"
+
+#: Legacy hoods speak the fan frame protocol, which is what the poll frame
+#: is.  Other categories reached over MQTT have no poll frame of their own
+#: and are read from the reports they push.
+HOOD_CATEGORY = "RYYJ"
 
 
 class _DeviceIndex:
@@ -274,9 +287,22 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
         self._sse_task: asyncio.Task[None] | None = None
         self._sse_connected = False
-        self._mqtt_task: asyncio.Task[None] | None = None
-        self._mqtt: RokiMqttClient | None = None
+        # One link per broker: a fleet can be split between the LAN broker
+        # and the vendor's, and each half needs its own connection, its own
+        # subscriptions and its own poll loop.
+        self._mqtt_tasks: dict[str, asyncio.Task[None]] = {}
+        self._mqtt_links: dict[str, RokiMqttClient] = {}
         self._mqtt_connected = False
+        # Devices the LAN broker has actually answered for during this run.
+        # Memory only: it is an observation, not configuration.
+        self._local_devices: set[str] = set()
+        # When each device was last heard *on the LAN link*, which is the
+        # evidence the probe reads -- what the vendor link heard says nothing
+        # about the device being reachable at home.
+        self._local_seen: dict[str, float] = {}
+        # Categories already told that no poll frame is known for them, so a
+        # five second loop cannot repeat the same line.
+        self._no_poll_categories: set[str] = set()
         self._refresh_task: asyncio.Task[None] | None = None
         self._online_task: asyncio.Task[None] | None = None
         self._stopping = False
@@ -304,6 +330,26 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         self._batch_unsupported = False
         # Idle back-off: consecutive polls that found the whole fleet quiet.
         self._idle_strikes = 0
+
+    @property
+    def _mqtt(self) -> RokiMqttClient | None:
+        """The link a device uses when it has no link of its own.
+
+        The cloud link wins, because a device stays on the vendor broker
+        until the LAN broker proves it can reach it.  A coordinator built by
+        a test -- or before the split -- can be handed a link directly, and
+        that link is the fallback.
+        """
+        links = self.__dict__.get("_mqtt_links") or {}
+        for transport in (MQTT_CLOUD, MQTT_LOCAL):
+            link = links.get(transport)
+            if link is not None:
+                return link
+        return self.__dict__.get("_mqtt_fallback")
+
+    @_mqtt.setter
+    def _mqtt(self, link: RokiMqttClient | None) -> None:
+        self._mqtt_fallback = link
 
     @property
     def device_ids(self) -> list[str]:
@@ -337,6 +383,88 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
     @property
     def mqtt_device_ids(self) -> list[str]:
         return list(self._index().mqtt_ids)
+
+    # -- which broker a device talks to -------------------------------
+
+    def _mqtt_transport(self, guid: str) -> str:
+        """Which broker this device speaks to right now.
+
+        REST/SSE devices never use MQTT at all, so they answer ``cloud`` and
+        are ignored by the MQTT half.  An MQTT device only moves to the LAN
+        broker once a probe on that broker was actually answered -- being
+        listed in the options is not enough, because the hood can be out of
+        the house, or simply not redirected.
+        """
+        if self.is_rest_device(guid):
+            return MQTT_CLOUD
+        options = getattr(self.entry, "options", None)
+        if not may_use_local_broker(options, guid):
+            return MQTT_CLOUD
+        confirmed = self.__dict__.get("_local_devices") or ()
+        return MQTT_LOCAL if guid in confirmed else MQTT_CLOUD
+
+    def _link_for(self, guid: str) -> RokiMqttClient | None:
+        """The live link that can reach this device, if any."""
+        links = self.__dict__.get("_mqtt_links") or {}
+        link = links.get(self._mqtt_transport(guid))
+        return link if link is not None else self._mqtt
+
+    def mqtt_device_ids_for(self, transport: str) -> list[str]:
+        """The MQTT devices whose broker is ``transport`` right now."""
+        return [
+            guid
+            for guid in self._index().mqtt_ids
+            if self._mqtt_transport(guid) == transport
+        ]
+
+    def _wanted_transports(self) -> list[str]:
+        """Which brokers hold at least one device that could use them."""
+        options = getattr(self.entry, "options", None)
+        mqtt_ids = self._index().mqtt_ids
+        wanted: list[str] = []
+        if any(may_use_local_broker(options, guid) for guid in mqtt_ids):
+            wanted.append(MQTT_LOCAL)
+        if any(self._mqtt_transport(guid) == MQTT_CLOUD for guid in mqtt_ids):
+            # Pinned to the vendor broker, not proven on the LAN broker yet,
+            # or no LAN broker configured: it has nowhere else to go.
+            wanted.append(MQTT_CLOUD)
+        return wanted
+
+    def _ensure_cloud_link(self) -> None:
+        """Start the vendor link once some device needs it.
+
+        The vendor link is what a device falls back to when the LAN broker
+        did not answer the probe, or stopped working afterwards, so it is
+        started on demand rather than always -- a fully local fleet must not
+        keep a connection to the vendor broker open just in case.
+        """
+        if self.__dict__.get('_stopping'):
+            return
+        if not self.mqtt_device_ids_for(MQTT_CLOUD):
+            return
+        tasks = self.__dict__.setdefault("_mqtt_tasks", {})
+        if MQTT_CLOUD in tasks:
+            return
+        tasks[MQTT_CLOUD] = self.hass.async_create_background_task(
+            self._mqtt_loop(MQTT_CLOUD), f'{DOMAIN} mqtt cloud'
+        )
+
+    def _prune_unused_links(self) -> None:
+        """Drop the vendor link once no device is left on it."""
+        tasks = self.__dict__.get("_mqtt_tasks") or {}
+        task = tasks.get(MQTT_CLOUD)
+        if task is None:
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:  # no running loop: nobody is the caller
+            current = None
+        if task is current:
+            return
+        if self.mqtt_device_ids_for(MQTT_CLOUD):
+            return
+        _LOGGER.debug('every MQTT device is on the LAN broker; closing the vendor link')
+        task.cancel()
 
     # -- online state -----------------------------------------------------
 
@@ -1122,7 +1250,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         on: bool | None = None,
         minutes: int | None = None,
     ) -> None:
-        mqtt = self._mqtt
+        mqtt = self._link_for(device_id)
         if mqtt is None:
             raise RokiApiError(
                 "MQTT is not connected yet, retry in a few seconds"
@@ -1155,9 +1283,17 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             self._sse_task = self.hass.async_create_background_task(
                 self._sse_loop(), f"{DOMAIN} sse"
             )
-        if self._index().mqtt_ids and self._mqtt_task is None:
-            self._mqtt_task = self.hass.async_create_background_task(
-                self._mqtt_loop(), f"{DOMAIN} mqtt"
+        if not self._index().mqtt_ids:
+            return
+        tasks = self.__dict__.setdefault("_mqtt_tasks", {})
+        # The vendor link goes first: a device the LAN broker has not proven
+        # yet belongs to it, and a command that arrives during the probe has
+        # to have somewhere to go.
+        for transport in reversed(self._wanted_transports()):
+            if transport in tasks:
+                continue
+            tasks[transport] = self.hass.async_create_background_task(
+                self._mqtt_loop(transport), f"{DOMAIN} mqtt {transport}"
             )
 
     async def async_stop_push(self) -> None:
@@ -1172,22 +1308,25 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         self._state("_level_reassert").clear()
         self._clear_learn_session()
         self._state("_learned_groups").clear()
-        for task in (
+        tasks = [
             getattr(self, "_sse_task", None),
-            getattr(self, "_mqtt_task", None),
             getattr(self, "_refresh_task", None),
             getattr(self, "_online_task", None),
-        ):
+        ]
+        tasks.extend((self.__dict__.get("_mqtt_tasks") or {}).values())
+        for task in tasks:
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
         self._sse_task = None
-        self._mqtt_task = None
         self._online_task = None
-        if self._mqtt is not None:
-            await self._mqtt.async_stop()
-            self._mqtt = None
+        (self.__dict__.get("_mqtt_tasks") or {}).clear()
+        links = self.__dict__.get("_mqtt_links") or {}
+        for link in list(links.values()):
+            await link.async_stop()
+        links.clear()
+        self._mqtt_fallback = None
 
     # -- server sent events ----------------------------------------------
 
@@ -1249,20 +1388,50 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     # -- MQTT (deviceSource == 0) ---------------------------------------
 
-    async def _mqtt_loop(self) -> None:
+    def _endpoint_for(self, transport: str) -> tuple[str, int]:
+        """The broker address this link dials."""
+        if transport == MQTT_LOCAL:
+            return mqtt_endpoint(getattr(self.entry, "options", None) or {})
+        return DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT
+
+    def _topics_for(self, transport: str, app_guid: str) -> set[str]:
+        """The topics this link must hear.
+
+        The LAN link also subscribes every device it is allowed to reach, even
+        an unproven one: its report is the proof.  The vendor link subscribes
+        whatever is assigned to it right now, which at startup is everything
+        that has not been confirmed on the LAN yet.
+        """
+        options = getattr(self.entry, "options", None)
+        topics: set[str] = set()
+        for guid in self._index().mqtt_ids:
+            if transport == MQTT_LOCAL:
+                wanted = may_use_local_broker(options, guid)
+            else:
+                wanted = self._mqtt_transport(guid) == MQTT_CLOUD
+            if not wanted:
+                continue
+            topics.add(topic_for(guid))
+            topics.add(topic_for(guid, broadcast=True))
+        # Direct replies/acks are unicast to the app guid.
+        topics.add(topic_for(app_guid))
+        return topics
+
+    async def _mqtt_loop(self, transport: str) -> None:
+        """Keep one broker connected and poll the devices assigned to it."""
         backoff = 5
         # Resolved once, not once per attempt: an options change reloads the
         # entry (see _async_entry_updated), so the endpoint cannot move under
         # this loop -- and a broker that is merely unreachable must not print
         # this on every reconnect, which at the capped backoff means the same
         # line every two minutes for as long as the outage lasts.
-        host, port = mqtt_endpoint(getattr(self.entry, "options", None) or {})
-        if (host, port) != (DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT):
+        host, port = self._endpoint_for(transport)
+        if transport == MQTT_LOCAL:
             _LOGGER.info(
                 "ROKI MQTT dials %s:%s instead of the vendor broker", host, port
             )
         # One retry loop can run for hours, and at the capped backoff it dials
-        # every two minutes: say why the MQTT half is quiet exactly once -- as a
+        # every two minutes: say why that half is quiet exactly once -- as a
         # warning, because that is what the README promises a user will find in
         # the log -- then drop back to debug until a connection succeeds again.
         reported_failure = False
@@ -1279,38 +1448,46 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                     app_guid,
                     host=host,
                     port=port,
-                    on_message=self._handle_mqtt_message,
+                    on_message=functools.partial(
+                        self._handle_mqtt_message, transport=transport
+                    ),
                 )
-                mqtt_ids = self._index().mqtt_ids
-                topics = {topic_for(guid) for guid in mqtt_ids}
-                topics.update(
-                    topic_for(guid, broadcast=True) for guid in mqtt_ids
-                )
-                # Direct replies/acks are unicast to the app guid.
-                topics.add(topic_for(app_guid))
-                mqtt.add_topics(topics)
+                mqtt.add_topics(self._topics_for(transport, app_guid))
 
                 await mqtt.async_start()
                 await mqtt.async_wait_connected(20)
-                self._mqtt = mqtt
+                links = self.__dict__.setdefault("_mqtt_links", {})
+                links[transport] = mqtt
                 self._mqtt_connected = True
                 backoff = 5
                 reported_failure = False
-                _LOGGER.debug("ROKI MQTT connected as %s", app_guid)
+                _LOGGER.debug(
+                    "ROKI MQTT connected as %s via %s", app_guid, transport
+                )
+
+                if transport == MQTT_LOCAL:
+                    # A hood that answers here is reachable here; one that does
+                    # not stays on the vendor broker.  Reconnects re-run the
+                    # probe, so a hood that comes home later moves over without
+                    # a reload.
+                    await self._async_probe_local(mqtt)
+                    self._prune_unused_links()
 
                 # The hood does not broadcast its state: the app asks for it
                 # with command 130 (AbsFan.onPolling) and the device answers
                 # with 131 on our unicast topic.
                 poll_interval = self._mqtt_poll_interval
                 while not self._stopping and mqtt.connected:
-                    await self._async_mqtt_poll(mqtt)
+                    await self._async_mqtt_poll(mqtt, transport)
                     await asyncio.sleep(poll_interval)
-                _LOGGER.debug("ROKI MQTT connection lost")
+                _LOGGER.debug("ROKI MQTT connection lost (%s)", transport)
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - keep retrying
                 if reported_failure:
-                    _LOGGER.debug("ROKI MQTT setup failed: %s", err)
+                    _LOGGER.debug(
+                        "ROKI MQTT setup failed (%s): %s", transport, err
+                    )
                 else:
                     reported_failure = True
                     _LOGGER.warning(
@@ -1320,27 +1497,124 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                         port,
                         err,
                     )
+                if transport == MQTT_LOCAL:
+                    # Nothing is reachable on the LAN broker, so hand every
+                    # device back to the vendor broker until it answers again.
+                    self.__dict__.setdefault("_local_devices", set()).clear()
+                    self._ensure_cloud_link()
             finally:
-                self._mqtt_connected = False
-                if self._mqtt is not None:
-                    await self._mqtt.async_stop()
-                    self._mqtt = None
-                elif mqtt is not None:
+                links = self.__dict__.get("_mqtt_links") or {}
+                if links.get(transport) is mqtt:
+                    links.pop(transport, None)
+                self._mqtt_connected = bool(links)
+                if mqtt is not None:
                     await mqtt.async_stop()
             if not self._stopping:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 120)
 
-    async def _async_mqtt_poll(self, mqtt: RokiMqttClient) -> None:
-        """Ask every MQTT hood for its current state (command 130)."""
+    async def _async_probe_local(self, mqtt: RokiMqttClient) -> None:
+        """Ask the LAN broker which devices actually answer there.
+
+        A device is only moved off the vendor broker once it has been heard on
+        the LAN broker: being listed in the options is a wish, a report is
+        evidence.  The answer is remembered for this run only -- it is an
+        observation, not configuration, and a reload simply looks again.
+        """
+        options = getattr(self.entry, "options", None)
+        confirmed = self.__dict__.setdefault("_local_devices", set())
+        pending = [
+            guid
+            for guid in self._index().mqtt_ids
+            if may_use_local_broker(options, guid) and guid not in confirmed
+        ]
+        if not pending:
+            return
+        heard: dict[str, float] = self.__dict__.setdefault("_local_seen", {})
+        # A device without a poll frame cannot be asked anything; it can still
+        # be *heard* here, which is just as good an answer, so both kinds wait
+        # on the same window -- one is prompted, the other only listened to.
+        probeable: list[str] = []
+        listening: list[str] = []
+        for guid in pending:
+            if self._speaks_fan_protocol(guid):
+                probeable.append(guid)
+            else:
+                self._note_missing_poll_frame(guid)
+                listening.append(guid)
+        wanted = probeable + listening
+        before = {guid: heard.get(guid, 0.0) for guid in wanted}
         payload = encode_fan_command(mqtt.app_guid, CMD_FAN_POLL)
-        for guid in self._index().mqtt_ids:
+        for guid in probeable:
+            with contextlib.suppress(RokiMqttError):
+                await mqtt.async_publish(topic_for(guid), payload)
+        deadline = time.monotonic() + LOCAL_PROBE_SECONDS
+        while (
+            wanted
+            and mqtt.connected
+            and not self._stopping
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.25)
+            for guid in list(wanted):
+                if heard.get(guid, 0.0) > before[guid]:
+                    confirmed.add(guid)
+                    wanted.remove(guid)
+        if wanted:
+            _LOGGER.debug(
+                "ROKI LAN broker did not answer for %d device(s); they stay on "
+                "the vendor broker",
+                len(wanted),
+            )
+
+    def _speaks_fan_protocol(self, guid: str) -> bool:
+        """Whether the fan poll frame means anything to this device."""
+        device = self._index().by_id.get(guid) or {}
+        dc = str(device.get("dc") or "").upper().strip()
+        # No dc at all is a legacy hood, which is what the driver falls back to.
+        return not dc or dc == HOOD_CATEGORY
+
+    def _note_missing_poll_frame(self, guid: str) -> None:
+        device = self._index().by_id.get(guid) or {}
+        category = str(device.get("dc") or "unknown").upper().strip()
+        seen = self.__dict__.setdefault("_no_poll_categories", set())
+        if category in seen:
+            return
+        seen.add(category)
+        _LOGGER.info(
+            "No poll frame is known for %s devices; they are read from their own "
+            "reports",
+            category,
+        )
+
+    async def _async_mqtt_poll(
+        self, mqtt: RokiMqttClient, transport: str | None = None
+    ) -> None:
+        """Ask the devices on this link for their current state (command 130)."""
+        if transport is None:
+            transport = self._link_transport(mqtt)
+        payload = encode_fan_command(mqtt.app_guid, CMD_FAN_POLL)
+        for guid in self.mqtt_device_ids_for(transport):
+            if not self._speaks_fan_protocol(guid):
+                self._note_missing_poll_frame(guid)
+                continue
             try:
                 await mqtt.async_publish(topic_for(guid), payload)
             except RokiMqttError as err:
                 _LOGGER.debug("Polling %s over MQTT failed: %s", guid, err)
 
-    def _handle_mqtt_message(self, topic: str, payload: bytes) -> None:
+    def _link_transport(self, mqtt: RokiMqttClient) -> str:
+        """Which broker a link object is bound to."""
+        for transport, link in (
+            self.__dict__.get("_mqtt_links") or {}
+        ).items():
+            if link is mqtt:
+                return transport
+        return MQTT_CLOUD
+
+    def _handle_mqtt_message(
+        self, topic: str, payload: bytes, transport: str | None = None
+    ) -> None:
         self._record_learn_frame(topic, payload)
         decoded = decode_fan_message(payload)
         if decoded is None:
@@ -1350,6 +1624,11 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             return
         properties = self._coerce_short_frame_timing(device_id, properties)
         self._last_seen[device_id] = time.time()
+        if transport == MQTT_LOCAL:
+            # Evidence for the probe: this device really is on our link, and
+            # that is what moves it off the vendor broker.
+            heard = self.__dict__.setdefault("_local_seen", {})
+            heard[device_id] = self._last_seen[device_id]
         if "rc" in properties:
             # 133/135/137: the hood's answer to a command we published.
             rc = properties["rc"]
