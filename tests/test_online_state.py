@@ -277,6 +277,79 @@ def test_mqtt_poll_interval_does_not_follow_the_rest_interval():
     assert instance._mqtt_poll_interval >= 5.0
 
 
+# -- two brokers, two answers -------------------------------------------
+
+
+class _Link:
+    """Stands in for one broker connection."""
+
+    def __init__(self, connected: bool = True) -> None:
+        self.connected = connected
+
+
+LOCAL_OPTIONS = {const.CONF_MQTT_HOST: "192.168.1.10"}
+
+
+def test_a_cloud_hood_is_unknown_when_only_the_lan_link_is_up():
+    """A dead vendor link must not read as "this hood is offline".
+
+    In a mixed fleet the LAN link keeps the coordinator "connected" on its
+    own, so one global flag says the socket is fine while the broker this
+    hood actually talks to is gone -- and its stale last report then looks
+    like the hood went away.  There is no signal, which is ``None``.
+    """
+    instance = _make_coordinator([MQTT_DEVICE], options=dict(LOCAL_OPTIONS))
+    instance._mqtt_connected = True
+    instance._mqtt_links = {coordinator_module.MQTT_LOCAL: _Link(True)}
+    instance._last_seen[MQTT_GUID] = time.time() - 3600
+    assert instance.online_state(MQTT_GUID) is None
+
+
+def test_a_local_hood_is_still_judged_on_its_own_reports():
+    """The per-link guard must not swallow the answer it was asked for.
+
+    Its own broker is up, so the usual threshold applies: recent report means
+    online, a silent hood means offline -- not "unknown" just because the
+    other link happens to be down.
+    """
+    instance = _make_coordinator([MQTT_DEVICE], options=dict(LOCAL_OPTIONS))
+    instance._mqtt_connected = True
+    instance._local_devices = {MQTT_GUID}
+    instance._mqtt_links = {
+        coordinator_module.MQTT_LOCAL: _Link(True),
+        coordinator_module.MQTT_CLOUD: _Link(False),
+    }
+    instance._last_seen[MQTT_GUID] = time.time()
+    assert instance.online_state(MQTT_GUID) is True
+    instance._last_seen[MQTT_GUID] = time.time() - 3600
+    assert instance.online_state(MQTT_GUID) is False
+
+
+def test_a_local_hood_reads_unknown_when_its_own_link_dropped():
+    instance = _make_coordinator([MQTT_DEVICE], options=dict(LOCAL_OPTIONS))
+    instance._mqtt_connected = True
+    instance._local_devices = {MQTT_GUID}
+    instance._mqtt_links = {
+        coordinator_module.MQTT_LOCAL: _Link(False),
+        coordinator_module.MQTT_CLOUD: _Link(True),
+    }
+    instance._last_seen[MQTT_GUID] = time.time() - 3600
+    assert instance.online_state(MQTT_GUID) is None
+
+
+def test_details_report_the_link_the_hood_uses():
+    instance = _make_coordinator([MQTT_DEVICE], options=dict(LOCAL_OPTIONS))
+    instance._mqtt_connected = True
+    instance._local_devices = {MQTT_GUID}
+    instance._mqtt_links = {
+        coordinator_module.MQTT_LOCAL: _Link(True),
+        coordinator_module.MQTT_CLOUD: _Link(False),
+    }
+    assert instance.online_details(MQTT_GUID)["MQTT 已连接"] is True
+    instance._local_devices = set()
+    assert instance.online_details(MQTT_GUID)["MQTT 已连接"] is False
+
+
 # -- REST/SSE devices ---------------------------------------------------
 
 

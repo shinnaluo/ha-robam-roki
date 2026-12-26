@@ -486,6 +486,18 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 return not cancelling()
         return True
 
+    def _link_is_up(self, transport: str) -> bool:
+        """Whether the broker this device talks to has a live socket.
+
+        The two links fail apart -- the vendor broker can be unreachable
+        while the LAN broker is fine -- so "some link is up" is not the
+        question worth asking about one device.
+        """
+        link = (self.__dict__.get("_mqtt_links") or {}).get(transport)
+        if link is None:
+            return False
+        return bool(getattr(link, "connected", True))
+
     async def _async_resubscribe_cloud(self, moved: list[str]) -> None:
         """Point the live vendor link at the devices that just came back.
 
@@ -536,9 +548,10 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         apart:
 
         * MQTT devices do not report connectivity anywhere, so the only signal
-          is whether they answered the last polls.  When our own socket to the
-          broker is down we have no signal at all and return ``None`` -- losing
-          the cloud is not the same as the hood being offline.
+          is whether they answered the last polls.  When our own socket to
+          that device's broker is down we have no signal at all and return
+          ``None`` -- losing one broker is not the same as the hood being
+          offline.
         * REST/SSE devices get a real answer from the cloud's online-state
           endpoint.
         """
@@ -549,7 +562,16 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             # The code's exact meaning is unconfirmed, so anything non-zero
             # counts as reachable and the raw value stays in the attributes.
             return code != 0
-        if not self._mqtt_connected:
+        links = self.__dict__.get("_mqtt_links") or {}
+        if links:
+            # With more than one link on record the answer is per broker:
+            # the vendor link being down says nothing about a hood that
+            # talks to the LAN broker, and the reverse holds too.  One
+            # flag for both would call that hood offline instead of
+            # unknown, which is what this method exists to avoid.
+            if not self._link_is_up(self._mqtt_transport(device_id)):
+                return None
+        elif not self._mqtt_connected:
             return None
         last_seen = self._last_seen.get(device_id)
         if last_seen is None:
@@ -618,7 +640,11 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 if last_seen
                 else None
             ),
-            "MQTT 已连接": self._mqtt_connected,
+            "MQTT 已连接": (
+                self._link_is_up(self._mqtt_transport(device_id))
+                if (self.__dict__.get("_mqtt_links") or {})
+                else self._mqtt_connected
+            ),
         }
 
     # -- polling ----------------------------------------------------------
