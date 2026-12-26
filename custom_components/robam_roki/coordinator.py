@@ -417,6 +417,12 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         mixed fleet, while the LAN link is being redialled -- would publish
         it where nothing listens and still report success.  Say there is no
         link instead, so the caller fails loudly and the state is not faked.
+
+        The same holds in the other direction for a device the options pin
+        to the vendor broker: while that link is down the LAN link is the
+        only one left, and publishing a pinned hood's command there is just
+        as quiet.  A device that is merely unproven still gets the try --
+        its DNS may already have been redirected ahead of the probe.
         """
         links = self.__dict__.get("_mqtt_links") or {}
         transport = self._mqtt_transport(guid)
@@ -425,7 +431,19 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             return link
         if transport == MQTT_LOCAL:
             return None
-        return self._mqtt
+        fallback = self._mqtt
+        if (
+            fallback is not None
+            and fallback is links.get(MQTT_LOCAL)
+            and not may_use_local_broker(
+                getattr(self.entry, "options", None), guid
+            )
+        ):
+            # Only the LAN link is up, and this device is kept off it on
+            # purpose: its DNS still points at the vendor broker, so the
+            # publish would be accepted here and never read by the hood.
+            return None
+        return fallback
 
     def mqtt_device_ids_for(self, transport: str) -> list[str]:
         """The MQTT devices whose broker is ``transport`` right now."""

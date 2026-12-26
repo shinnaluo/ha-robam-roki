@@ -694,6 +694,30 @@ def test_an_unproven_device_still_uses_the_link_that_is_up():
     ]
 
 
+def test_a_pinned_device_is_not_tried_on_the_lan_broker():
+    """Pinning a device to the vendor broker is a statement about its DNS.
+
+    The mixed fleet in the README is one hood on the LAN broker and one pinned
+    to the vendor broker.  If the vendor link drops while a command arrives,
+    the LAN link is the only one up -- and the LAN broker accepts a publish for
+    a hood whose DNS still points at the vendor, so the command would look
+    accepted and do nothing.
+    """
+    options = dict(LOCAL, **{const.CONF_CLOUD_DEVICES: [HOOD_TWO]})
+    instance = _make([_device(HOOD), _device(HOOD_TWO)], options=options)
+    instance._local_devices = {HOOD}
+    local = _RecordingMqtt()
+    instance._mqtt_links = {MQTT_LOCAL: local}
+
+    assert instance._link_for(HOOD_TWO) is None
+    with pytest.raises(coordinator_module.RokiApiError):
+        asyncio.run(instance._async_mqtt_command(HOOD_TWO, CMD_FAN_LIGHT, on=True))
+    assert local.published == []
+
+    # The unproven hood in the same fleet is still worth a try on that link.
+    assert instance._link_for(HOOD) is local
+
+
 def test_a_command_without_a_link_is_refused():
     instance = _make([_device(HOOD)], options=LOCAL)
     with pytest.raises(coordinator_module.RokiApiError):
