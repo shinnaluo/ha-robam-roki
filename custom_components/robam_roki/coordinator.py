@@ -1707,11 +1707,15 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         )
 
     async def _async_mqtt_poll(
-        self, mqtt: RokiMqttClient, transport: str | None = None
+        self, mqtt: RokiMqttClient, transport: str
     ) -> None:
-        """Ask the devices on this link for their current state (command 130)."""
-        if transport is None:
-            transport = self._link_transport(mqtt)
+        """Ask the devices on this link for their current state (command 130).
+
+        The transport is required rather than inferred from the link: the one
+        caller is the link's own loop, which knows which broker it dialled, and
+        a guess keyed on the link table answers wrongly for a link that has not
+        been registered yet.
+        """
         payload = encode_fan_command(mqtt.app_guid, CMD_FAN_POLL)
         for guid in self.mqtt_device_ids_for(transport):
             if not self._speaks_fan_protocol(guid):
@@ -1721,15 +1725,6 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 await mqtt.async_publish(topic_for(guid), payload)
             except RokiMqttError as err:
                 _LOGGER.debug("Polling %s over MQTT failed: %s", guid, err)
-
-    def _link_transport(self, mqtt: RokiMqttClient) -> str:
-        """Which broker a link object is bound to."""
-        for transport, link in (
-            self.__dict__.get("_mqtt_links") or {}
-        ).items():
-            if link is mqtt:
-                return transport
-        return MQTT_CLOUD
 
     def _handle_mqtt_message(
         self, topic: str, payload: bytes, transport: str | None = None
