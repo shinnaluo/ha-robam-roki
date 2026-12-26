@@ -274,6 +274,19 @@ class RokiMqttClient:
         """Remember topics; they are (re)subscribed on every connection."""
         self._topics.update(topics)
 
+    async def async_subscribe(self, topics: list[str] | set[str]) -> None:
+        """Add topics and subscribe them now if the socket is already up.
+
+        ``add_topics`` alone only takes effect at the next connection, which is
+        right for a dial but not for a link that is running and has just been
+        handed a device it did not have when it dialled: that device's reports
+        would never arrive.
+        """
+        self.add_topics(topics)
+        if self._writer is None or not self.connected:
+            return
+        await self._async_subscribe(sorted(set(topics)))
+
     async def async_start(self) -> None:
         if self._task is None or self._task.done():
             self._closing = False

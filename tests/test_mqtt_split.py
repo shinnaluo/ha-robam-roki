@@ -74,6 +74,9 @@ class _Client:
     async def async_get_devices(self):
         return []
 
+    async def async_get_app_guid(self):
+        return APP_GUID
+
 
 def _make(devices, options: dict[str, Any] | None = None):
     instance = object.__new__(coordinator_module.RokiCoordinator)
@@ -384,6 +387,69 @@ def test_the_vendor_link_keeps_the_devices_that_are_not_proven_local():
     cloud_topics = instance._topics_for(MQTT_CLOUD, APP_GUID)
     assert topic_for(HOOD_TWO) in cloud_topics
     assert topic_for(HOOD) not in cloud_topics
+
+
+class _SubscribingMqtt(_RecordingMqtt):
+    """A link that can be told about a new device while it is connected."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.subscribed: set[str] = set()
+
+    async def async_subscribe(self, topics) -> None:
+        self.subscribed.update(topics)
+
+
+def test_a_device_handed_back_is_subscribed_on_the_live_vendor_link(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A topic set fixed at dial time goes stale the first time a device moves.
+
+    Every hood was local, so the vendor link had already dropped their topics
+    (or dialled before they were confirmed).  When the LAN broker dies they are
+    routed back to it -- and a link that is already up does not resubscribe on
+    its own, so their reports land on a topic nobody listens to: commands are
+    delivered, the state stays frozen, and nothing says why.
+    """
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._local_devices = {HOOD}
+    cloud = _SubscribingMqtt()
+    instance._mqtt_links = {MQTT_CLOUD: cloud}
+
+    def _dead_client(app_guid: str, *, host: str, port: int, on_message=None):
+        raise RokiMqttError("nothing is listening on the LAN broker")
+
+    real_sleep = asyncio.sleep
+
+    async def _no_wait(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(coordinator_module, "RokiMqttClient", _dead_client)
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _no_wait)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(instance._mqtt_loop(MQTT_LOCAL))
+        for _ in range(100):
+            await real_sleep(0.01)
+            if cloud.subscribed:
+                break
+        instance._stopping = True
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert cloud.subscribed == {topic_for(HOOD), topic_for(HOOD, broadcast=True)}
+    assert instance._local_devices == set()
+
+
+def test_a_vendor_link_that_cannot_subscribe_is_left_alone():
+    """A coordinator built by a test -- or by any older double -- has no such
+    method, and the fallback must not fall over on it."""
+    instance = _make([_device(HOOD)], options=LOCAL)
+    instance._mqtt_links = {MQTT_CLOUD: _RecordingMqtt()}
+    asyncio.run(instance._async_resubscribe_cloud([HOOD]))
 
 
 # -- the probe -----------------------------------------------------------

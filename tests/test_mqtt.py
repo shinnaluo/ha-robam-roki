@@ -340,6 +340,18 @@ def test_client_speaks_mqtt_to_a_broker():
 
 
 
+def test_subscribing_before_the_socket_is_up_just_remembers_the_topics():
+    """The link is handed new devices while it is still retrying.
+
+    Subscribing has to wait for the next connection instead of failing: the
+    caller is the fallback path, and an exception there would abandon devices
+    that are owed a subscription on this link.
+    """
+    client = mqtt.RokiMqttClient(APP_GUID, host="127.0.0.1", port=1)
+    asyncio.run(client.async_subscribe(["roki/one"]))
+    assert "roki/one" in client._topics
+
+
 async def _hang_up(reader, writer):
     """Accept and drop the socket: enough to get a port nobody listens on."""
     writer.close()

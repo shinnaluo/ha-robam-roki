@@ -486,6 +486,30 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 return not cancelling()
         return True
 
+    async def _async_resubscribe_cloud(self, moved: list[str]) -> None:
+        """Point the live vendor link at the devices that just came back.
+
+        Its topics were fixed when it dialled, and a hood only moves back to
+        it later, when the LAN broker stopped answering.  Without this the
+        link publishes commands the hood never answers, because its reports
+        go to a topic nobody subscribed: the state freezes while every
+        command still looks delivered.
+        """
+        link = (self.__dict__.get("_mqtt_links") or {}).get(MQTT_CLOUD)
+        subscribe = getattr(link, "async_subscribe", None)
+        if link is None or not moved or not callable(subscribe):
+            return
+        topics: set[str] = set()
+        for guid in moved:
+            topics.add(topic_for(guid))
+            topics.add(topic_for(guid, broadcast=True))
+        try:
+            await subscribe(topics)
+        except Exception as err:  # noqa: BLE001 - the fallback must still run
+            _LOGGER.debug(
+                "could not resubscribe the vendor link (%s): %s", MQTT_CLOUD, err
+            )
+
     def _prune_unused_links(self) -> None:
         """Drop the vendor link once no device is left on it."""
         tasks = self.__dict__.get("_mqtt_tasks") or {}
@@ -1541,8 +1565,14 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 if transport == MQTT_LOCAL:
                     # Nothing is reachable on the LAN broker, so hand every
                     # device back to the vendor broker until it answers again.
-                    self.__dict__.setdefault("_local_devices", set()).clear()
+                    moved = sorted(
+                        self.__dict__.setdefault("_local_devices", set())
+                    )
+                    self._local_devices.clear()
                     self._ensure_cloud_link()
+                    # The vendor link may already be up with the topic set it
+                    # dialled with, which does not include these devices.
+                    await self._async_resubscribe_cloud(moved)
             finally:
                 links = self.__dict__.get("_mqtt_links") or {}
                 if links.get(transport) is mqtt:
