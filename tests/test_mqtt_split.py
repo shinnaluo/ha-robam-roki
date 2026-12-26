@@ -874,3 +874,41 @@ def test_the_dump_carries_the_split_and_survives_a_broken_summary():
     assert len(pinned) == 1
     assert HOOD_TWO not in pinned[0]
     assert reported["polling"] == {}
+
+
+def test_the_command_error_names_the_option_that_closed_the_links(caplog):
+    """Push off is not a link that is about to come up: it is a knob.
+
+    The option is the only thing that opens the MQTT links, so with it off a
+    legacy hood has no command channel at all.  "Retry in a few seconds"
+    would send the user round in circles -- the retry fails for as long as
+    the option stays off -- so the error has to name the option, and setup
+    has to say the fleet is read-only before the first command finds out.
+    """
+    instance = _make([_device(HOOD)])
+    instance.enable_sse = False
+
+    with caplog.at_level("WARNING"):
+        instance.async_start_push()
+    assert instance.hass.background == []
+    assert any(
+        "cannot be controlled" in record.getMessage() for record in caplog.records
+    )
+
+    with pytest.raises(coordinator_module.RokiApiError) as refused:
+        asyncio.run(instance._async_mqtt_command(HOOD, CMD_FAN_LIGHT, on=True))
+    assert "push" in str(refused.value)
+    assert "retry" not in str(refused.value)
+
+    transport = coordinator_module._DeviceTransport(instance, HOOD)
+    with pytest.raises(coordinator_module.RokiApiError) as frame:
+        asyncio.run(transport.async_send_frame(CMD_FAN_LIGHT, b"\x01"))
+    assert "push" in str(frame.value)
+
+
+def test_a_link_that_is_merely_down_keeps_the_retry_message():
+    instance = _make([_device(HOOD)])
+
+    with pytest.raises(coordinator_module.RokiApiError) as refused:
+        asyncio.run(instance._async_mqtt_command(HOOD, CMD_FAN_LIGHT, on=True))
+    assert "retry in a few seconds" in str(refused.value)

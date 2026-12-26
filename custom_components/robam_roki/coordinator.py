@@ -215,7 +215,7 @@ class _DeviceTransport:
         # while nothing happens at the appliance.
         mqtt = coordinator._link_for(self._device_id)
         if mqtt is None:
-            raise RokiApiError("MQTT is not connected yet")
+            raise coordinator._mqtt_off_error()
         from .devices.base import MAX_MQTT_BODY_BYTES
 
         if len(body) > MAX_MQTT_BODY_BYTES:
@@ -1350,6 +1350,22 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     # -- learning mode lives in coordinator_learn.LearnMixin --------------
 
+    def _mqtt_off_error(self) -> RokiApiError:
+        """Why a command found no link to leave through.
+
+        "Retry in a few seconds" only holds while a link is being dialled.
+        Real-time push is the one switch that opens those links, so with it
+        off there is nothing to wait for: the retry would fail for as long as
+        the option stays off, and the user would keep retrying a knob that is
+        not going to turn itself back on.  Name the option instead.
+        """
+        if not getattr(self, "enable_sse", True):
+            return RokiApiError(
+                "Real-time push is off in the options, so MQTT hoods cannot be "
+                "controlled; turn push back on to send commands"
+            )
+        return RokiApiError("MQTT is not connected yet, retry in a few seconds")
+
     async def _async_mqtt_command(
         self,
         device_id: str,
@@ -1361,9 +1377,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
     ) -> None:
         mqtt = self._link_for(device_id)
         if mqtt is None:
-            raise RokiApiError(
-                "MQTT is not connected yet, retry in a few seconds"
-            )
+            raise self._mqtt_off_error()
         payload = encode_fan_command(
             mqtt.app_guid,
             command,
@@ -1387,6 +1401,16 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     def async_start_push(self) -> None:
         if not self.enable_sse:
+            if self._index().mqtt_ids:
+                # The option closes the MQTT links along with the SSE stream,
+                # and for a legacy hood that link is not only its push but its
+                # command channel.  Say so once, while the fleet is built,
+                # instead of surprising the first command.
+                _LOGGER.warning(
+                    "Real-time push is off, so the MQTT links stay closed: "
+                    "legacy hoods are read over the cloud API but cannot be "
+                    "controlled until push is turned back on"
+                )
             return
         if self._index().rest_ids and self._sse_task is None:
             self._sse_task = self.hass.async_create_background_task(
